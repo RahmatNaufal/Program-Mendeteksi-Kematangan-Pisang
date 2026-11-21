@@ -1,0 +1,6 @@
+path: D:\KULIAH\Kuliah\SEMESTER 3\p pengolahan citra digital\Proyek Akhir\dataset_split
+train: images/train
+val: images/val
+nc: 1
+names:
+  0: pisang

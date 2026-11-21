@@ -1,548 +1,12 @@
 import os
 import sys
-import cv2
-import numpy as np
-
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
-from PyQt5.QtWidgets import (
-    QApplication, QWidget, QMainWindow, QLabel, QPushButton, QFrame,
-    QVBoxLayout, QHBoxLayout, QProgressBar, QFileDialog, QMessageBox,
-    QGraphicsDropShadowEffect, QSizePolicy
-)
-
-
-# ==========================================================
-# 1. PROSES DETEKSI KEMATANGAN PISANG (LOGIKA ASLI, TIDAK DIUBAH)
-# ==========================================================
-
-def deteksi_pisang(nama_file):
-    gambar = cv2.imread(nama_file)
-
-    if gambar is None:
-        raise ValueError("Gambar tidak dapat dibaca.")
-
-    gambar = cv2.resize(gambar, (600, 400))
-
-    blur = cv2.GaussianBlur(gambar, (5, 5), 0)
-
-    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
-
-    # SEGMENTASI OBJEK PISANG
-    h, s, v = cv2.split(hsv)
-
-    # Mengambil objek pisang dan menghilangkan latar putih
-    bawah_pisang = np.array([0, 35, 30])
-    atas_pisang = np.array([90, 255, 255])
-
-    mask_pisang = cv2.inRange(hsv, bawah_pisang, atas_pisang)
-
-    # Menghilangkan noise kecil
-    kernel_kecil = np.ones((3, 3), np.uint8)
-    kernel_sedang = np.ones((7, 7), np.uint8)
-
-    mask_pisang = cv2.morphologyEx(mask_pisang, cv2.MORPH_OPEN, kernel_kecil)
-
-    # Menutup celah kecil pada objek
-    mask_pisang = cv2.morphologyEx(mask_pisang, cv2.MORPH_CLOSE, kernel_sedang)
-
-    # Mencari kontur objek
-    kontur, _ = cv2.findContours(
-        mask_pisang, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    if not kontur:
-        raise ValueError("Objek pisang tidak ditemukan.")
-
-    # Mengambil kontur terbesar
-    kontur_terbesar = max(kontur, key=cv2.contourArea)
-
-    tinggi, lebar = mask_pisang.shape
-    luas_gambar = tinggi * lebar
-
-    if cv2.contourArea(kontur_terbesar) < luas_gambar * 0.05:
-        raise ValueError("Objek pisang terlalu kecil atau tidak terdeteksi.")
-
-    # Membuat mask khusus objek pisang
-    mask_objek = np.zeros_like(mask_pisang)
-
-    cv2.drawContours(
-        mask_objek, [kontur_terbesar], -1, 255, thickness=cv2.FILLED
-    )
-
-    # Menghitung total piksel objek
-    total_piksel = cv2.countNonZero(mask_objek)
-
-    if total_piksel == 0:
-        raise ValueError("Area objek pisang kosong.")
-
-    # Rentang HSV untuk setiap warna
-    rentang_warna = {
-        "Hijau": (np.array([35, 40, 40]), np.array([85, 255, 255])),
-        "Kuning": (np.array([18, 50, 50]), np.array([34, 255, 255])),
-        "Cokelat": (np.array([2, 40, 20]), np.array([17, 255, 200])),
-    }
-
-    persentase = {}
-
-    for warna, (bawah, atas) in rentang_warna.items():
-        mask_warna = cv2.inRange(hsv, bawah, atas)
-        mask_warna = cv2.bitwise_and(mask_warna, mask_objek)
-        jumlah = cv2.countNonZero(mask_warna)
-        persentase[warna] = jumlah / total_piksel * 100
-
-    # Menentukan warna dominan
-    warna_dominan = max(persentase, key=persentase.get)
-
-    klasifikasi = {
-        "Hijau": "Belum Matang",
-        "Kuning": "Matang",
-        "Cokelat": "Terlalu Matang",
-    }
-
-    kematangan = klasifikasi[warna_dominan]
-
-    # Hasil segmentasi
-    hasil_segmentasi = cv2.bitwise_and(gambar, gambar, mask=mask_objek)
-
-    return gambar, hasil_segmentasi, persentase, warna_dominan, kematangan
-
-
-# ==========================================================
-# 2. TEMA / WARNA
-# ==========================================================
-
-WARNA_TAMPILAN = {
-    "Hijau": "#4CAF6A",
-    "Kuning": "#F2C230",
-    "Cokelat": "#A0694A",
-}
-
-WARNA_STATUS = {
-    "Belum Matang": ("#E3F4E8", "#2E7D46"),
-    "Matang": ("#FFF6D6", "#9A7400"),
-    "Terlalu Matang": ("#F3E6DE", "#7A4A2E"),
-}
-
-STYLE = """
-QMainWindow, QWidget#root {
-    background: #F7F4EC;
-}
-QFrame#header {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 #F7C948, stop:1 #F2A93B);
-    border-radius: 18px;
-}
-QLabel#judul {
-    color: #3B2A00;
-    font-size: 26px;
-    font-weight: 800;
-}
-QLabel#subjudul {
-    color: #6B4F0A;
-    font-size: 12px;
-}
-QFrame#kartu {
-    background: #FFFFFF;
-    border-radius: 16px;
-}
-QLabel#judulKartu {
-    color: #5C4A1A;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 1px;
-}
-QLabel#area {
-    background: #FAF7EF;
-    border: 2px dashed #E3DAC2;
-    border-radius: 12px;
-    color: #A89F88;
-    font-size: 13px;
-}
-QLabel#judulHasil {
-    color: #3B2A00;
-    font-size: 16px;
-    font-weight: 800;
-}
-QLabel#kecil {
-    color: #8A8167;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 1px;
-}
-QLabel#namaWarna {
-    color: #3A3A3A;
-    font-size: 12px;
-}
-QLabel#nilaiWarna {
-    color: #222222;
-    font-size: 12px;
-    font-weight: 700;
-}
-QLabel#dominan {
-    color: #3B2A00;
-    font-size: 24px;
-    font-weight: 800;
-}
-QLabel#status {
-    background: #EEEEEE;
-    color: #555555;
-    border-radius: 14px;
-    padding: 10px 16px;
-    font-size: 14px;
-    font-weight: 700;
-}
-QFrame#garis {
-    background: #EFE9D8;
-    max-height: 1px;
-    min-height: 1px;
-}
-QProgressBar {
-    background: #F0EBDC;
-    border: none;
-    border-radius: 6px;
-    max-height: 12px;
-    min-height: 12px;
-}
-QPushButton {
-    border: none;
-    border-radius: 12px;
-    padding: 13px 28px;
-    font-size: 13px;
-    font-weight: 700;
-    color: white;
-}
-QPushButton#pilih {
-    background: #3E9B5C;
-}
-QPushButton#pilih:hover {
-    background: #348550;
-}
-QPushButton#pilih:pressed {
-    background: #2A6D41;
-}
-QPushButton#reset {
-    background: #8C8570;
-}
-QPushButton#reset:hover {
-    background: #766F5C;
-}
-QPushButton#reset:pressed {
-    background: #625C4C;
-}
-QLabel#info {
-    color: #8A8167;
-    font-size: 11px;
-}
-"""
-
-
-def beri_bayangan(widget, blur=30, alpha=40):
-    efek = QGraphicsDropShadowEffect()
-    efek.setBlurRadius(blur)
-    efek.setOffset(0, 4)
-    efek.setColor(QColor(38, 32, 46, alpha))
-    widget.setGraphicsEffect(efek)
-
-
-def numpy_ke_pixmap(bgr):
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    rgb = np.ascontiguousarray(rgb)
-    h, w, ch = rgb.shape
-    qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
-
-
-# ==========================================================
-# 3. WIDGET GAMBAR (otomatis menyesuaikan ukuran jendela)
-# ==========================================================
-
-class AreaGambar(QLabel):
-    def __init__(self):
-        super().__init__("Belum ada gambar")
-        self.setObjectName("area")
-        self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(260, 150)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self._pixmap = None
-
-    def set_gambar(self, pixmap):
-        self._pixmap = pixmap
-        self._perbarui()
-
-    def hapus(self):
-        self._pixmap = None
-        self.clear()
-        self.setText("Belum ada gambar")
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._perbarui()
-
-    def _perbarui(self):
-        if self._pixmap is not None:
-            self.setPixmap(
-                self._pixmap.scaled(
-                    self.width() - 8, self.height() - 8,
-                    Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            )
-
-
-def buat_kartu_gambar(judul):
-    kartu = QFrame()
-    kartu.setObjectName("kartu")
-    beri_bayangan(kartu)
-
-    tata = QVBoxLayout(kartu)
-    tata.setContentsMargins(16, 14, 16, 16)
-    tata.setSpacing(10)
-
-    label = QLabel(judul)
-    label.setObjectName("judulKartu")
-    tata.addWidget(label)
-
-    area = AreaGambar()
-    tata.addWidget(area, 1)
-
-    return kartu, area
-
-
-# ==========================================================
-# 4. JENDELA UTAMA
-# ==========================================================
-
-class JendelaPisang(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Deteksi Kematangan Pisang")
-        self.resize(1050, 760)
-        self.setMinimumSize(900, 680)
-
-        root = QWidget()
-        root.setObjectName("root")
-        self.setCentralWidget(root)
-
-        utama = QVBoxLayout(root)
-        utama.setContentsMargins(24, 20, 24, 20)
-        utama.setSpacing(18)
-
-        utama.addWidget(self._buat_header())
-
-        isi = QHBoxLayout()
-        isi.setSpacing(18)
-
-        # Kolom kiri: dua gambar
-        kolom_gambar = QVBoxLayout()
-        kolom_gambar.setSpacing(18)
-
-        kartu_asli, self.area_asli = buat_kartu_gambar("GAMBAR ASLI")
-        kartu_seg, self.area_segmentasi = buat_kartu_gambar("HASIL SEGMENTASI")
-        kolom_gambar.addWidget(kartu_asli, 1)
-        kolom_gambar.addWidget(kartu_seg, 1)
-
-        isi.addLayout(kolom_gambar, 1)
-        isi.addWidget(self._buat_panel_hasil())
-
-        utama.addLayout(isi, 1)
-        utama.addLayout(self._buat_tombol())
-
-        self.setStyleSheet(STYLE)
-
-    # ---------- Header ----------
-    def _buat_header(self):
-        header = QFrame()
-        header.setObjectName("header")
-        beri_bayangan(header, 24, 50)
-
-        tata = QVBoxLayout(header)
-        tata.setContentsMargins(20, 18, 20, 18)
-        tata.setSpacing(4)
-
-        judul = QLabel("🍌  DETEKSI KEMATANGAN PISANG")
-        judul.setObjectName("judul")
-        judul.setAlignment(Qt.AlignCenter)
-
-        sub = QLabel("Pengolahan Citra Digital  |  Metode HSV")
-        sub.setObjectName("subjudul")
-        sub.setAlignment(Qt.AlignCenter)
-
-        tata.addWidget(judul)
-        tata.addWidget(sub)
-        return header
-
-    # ---------- Panel hasil ----------
-    def _buat_panel_hasil(self):
-        panel = QFrame()
-        panel.setObjectName("kartu")
-        panel.setFixedWidth(310)
-        beri_bayangan(panel)
-
-        tata = QVBoxLayout(panel)
-        tata.setContentsMargins(22, 20, 22, 22)
-        tata.setSpacing(6)
-
-        judul = QLabel("HASIL ANALISIS")
-        judul.setObjectName("judulHasil")
-        tata.addWidget(judul)
-        tata.addSpacing(8)
-
-        sub = QLabel("PERSENTASE WARNA")
-        sub.setObjectName("kecil")
-        tata.addWidget(sub)
-        tata.addSpacing(4)
-
-        self.label_persen = {}
-        self.batang = {}
-
-        for warna, kode in WARNA_TAMPILAN.items():
-            baris = QHBoxLayout()
-            nama = QLabel(warna)
-            nama.setObjectName("namaWarna")
-            nilai = QLabel("0.00%")
-            nilai.setObjectName("nilaiWarna")
-            nilai.setAlignment(Qt.AlignRight)
-            baris.addWidget(nama)
-            baris.addWidget(nilai)
-            tata.addLayout(baris)
-
-            bar = QProgressBar()
-            bar.setRange(0, 1000)
-            bar.setValue(0)
-            bar.setTextVisible(False)
-            bar.setStyleSheet(
-                f"QProgressBar::chunk {{ background: {kode}; border-radius: 6px; }}"
-            )
-            tata.addWidget(bar)
-            tata.addSpacing(8)
-
-            self.label_persen[warna] = nilai
-            self.batang[warna] = bar
-
-        garis = QFrame()
-        garis.setObjectName("garis")
-        tata.addSpacing(4)
-        tata.addWidget(garis)
-        tata.addSpacing(8)
-
-        k1 = QLabel("WARNA DOMINAN")
-        k1.setObjectName("kecil")
-        tata.addWidget(k1)
-
-        self.label_dominan = QLabel("-")
-        self.label_dominan.setObjectName("dominan")
-        tata.addWidget(self.label_dominan)
-        tata.addSpacing(12)
-
-        k2 = QLabel("TINGKAT KEMATANGAN")
-        k2.setObjectName("kecil")
-        tata.addWidget(k2)
-
-        self.label_kematangan = QLabel("Belum dianalisis")
-        self.label_kematangan.setObjectName("status")
-        self.label_kematangan.setAlignment(Qt.AlignCenter)
-        self.label_kematangan.setWordWrap(True)
-        tata.addWidget(self.label_kematangan)
-
-        tata.addStretch(1)
-        return panel
-
-    # ---------- Tombol ----------
-    def _buat_tombol(self):
-        kolom = QVBoxLayout()
-        kolom.setSpacing(8)
-
-        baris = QHBoxLayout()
-        baris.addStretch(1)
-
-        tombol_pilih = QPushButton("📂  PILIH GAMBAR")
-        tombol_pilih.setObjectName("pilih")
-        tombol_pilih.setCursor(Qt.PointingHandCursor)
-        tombol_pilih.clicked.connect(self.pilih_gambar)
-
-        tombol_reset = QPushButton("↺  RESET HASIL")
-        tombol_reset.setObjectName("reset")
-        tombol_reset.setCursor(Qt.PointingHandCursor)
-        tombol_reset.clicked.connect(self.reset_hasil)
-
-        baris.addWidget(tombol_pilih)
-        baris.addSpacing(10)
-        baris.addWidget(tombol_reset)
-        baris.addStretch(1)
-
-        info = QLabel("Pilih gambar lain untuk melakukan analisis berikutnya.")
-        info.setObjectName("info")
-        info.setAlignment(Qt.AlignCenter)
-
-        kolom.addLayout(baris)
-        kolom.addWidget(info)
-        return kolom
-
-    # ---------- Aksi ----------
-    def pilih_gambar(self):
-        nama_file, _ = QFileDialog.getOpenFileName(
-            self,
-            "Pilih gambar pisang",
-            "",
-            "Gambar (*.jpg *.jpeg *.png *.bmp);;Semua file (*.*)",
-        )
-
-        if not nama_file:
-            return
-
-        try:
-            gambar, segmentasi, persentase, dominan, kematangan = (
-                deteksi_pisang(nama_file)
-            )
-
-            self.area_asli.set_gambar(numpy_ke_pixmap(gambar))
-            self.area_segmentasi.set_gambar(numpy_ke_pixmap(segmentasi))
-
-            for warna, nilai in persentase.items():
-                self.label_persen[warna].setText(f"{nilai:.2f}%")
-                self.batang[warna].setValue(int(min(max(nilai, 0), 100) * 10))
-
-            self.label_dominan.setText(dominan)
-            self._set_status(kematangan)
-
-        except Exception as e:
-            QMessageBox.critical(self, "Gagal memproses gambar", str(e))
-
-    def _set_status(self, kematangan):
-        latar, teks = WARNA_STATUS.get(kematangan, ("#EEEEEE", "#555555"))
-        self.label_kematangan.setText(kematangan)
-        self.label_kematangan.setStyleSheet(
-            f"background: {latar}; color: {teks}; border-radius: 14px;"
-            "padding: 10px 16px; font-size: 14px; font-weight: 700;"
-        )
-
-    def reset_hasil(self):
-        self.area_asli.hapus()
-        self.area_segmentasi.hapus()
-
-        for warna in self.label_persen:
-            self.label_persen[warna].setText("0.00%")
-            self.batang[warna].setValue(0)
-
-        self.label_dominan.setText("-")
-        self.label_kematangan.setText("Belum dianalisis")
-        self.label_kematangan.setStyleSheet("")  # kembali ke gaya bawaan
-
-
-# ==========================================================
-# 5. MENJALANKAN APLIKASI
-# ============================import os
-import sys
 from datetime import datetime
 from string import Template
 
 import cv2
 import numpy as np
 
-from PyQt5.QtCore import (
-    Qt, QRectF, QSize, QTimer, QVariantAnimation, QEasingCurve, pyqtSignal,
-    QPropertyAnimation
-)
+from PyQt5.QtCore import Qt, QRectF, QSize, QVariantAnimation, QEasingCurve
 from PyQt5.QtGui import (
     QImage, QPixmap, QFont, QColor, QPainter, QPainterPath, QFontDatabase,
     QPen, QIcon
@@ -551,8 +15,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFrame,
     QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QMessageBox,
     QSizePolicy, QDialog, QTabWidget, QPlainTextEdit, QListWidget,
-    QListWidgetItem, QStackedWidget, QLineEdit, QCheckBox, QScrollArea,
-    QGraphicsDropShadowEffect, QGraphicsOpacityEffect
+    QListWidgetItem, QStackedWidget, QLineEdit, QCheckBox
 )
 
 
@@ -586,6 +49,23 @@ BATAS_HITAM_V = 90
 BATAS_GELAP_PISANG = 40.0  # % piksel hitam minimal pada objek
 BATAS_ASPEK_GELAP = 1.4    # rasio sisi minimal agar tetap dianggap memanjang
 
+# MobileNet juga sering salah pada sisir hijau yang belum matang. Bila model
+# ragu tetapi objek jelas berupa sisir (hijau + kuning, dan terpecah menjadi
+# beberapa pisang), pemeriksaan warna/bentuk boleh mengambil alih keputusan.
+BATAS_HIJAU_MODEL_RAGU = 40.0  # % hijau minimal pada objek
+BATAS_KUNING_MODEL_RAGU = 10.0 # % kuning minimal pada objek
+BATAS_SISIR_MODEL_RAGU = 2     # jumlah pisang minimal hasil pemisahan sisir
+
+# Klasifikasi kematangan tidak memakai "warna terbesar" mentah, karena hijau
+# dan kuning bisa hampir seimbang (misalnya 44,9% vs 42,7%). Hijau baru
+# menang bila unggul jelas; kuning yang nyata tetap dihitung matang.
+BATAS_SELISIH_HIJAU = 6.0      # hijau harus unggul sekian poin atas kuning
+BATAS_HIJAU_MIN = 25.0         # hijau harus cukup banyak untuk disebut belum matang
+BATAS_KUNING_MIN = 12.0        # kuning cukup untuk disebut matang
+BATAS_COKLAT_MIN = 30.0        # cokelat cukup untuk disebut terlalu matang
+BATAS_HITAM_KUAT = 40.0        # hitam sangat dominan -> busuk
+BATAS_HITAM_DEKAT = 35.0       # hitam jelas terbesar -> tetap busuk
+
 # Satu pisang minimal seluas ini (% citra) agar bintik atau noise tidak ikut
 # dihitung sebagai pisang tersendiri.
 BATAS_LUAS_OBJEK = 2.0
@@ -600,12 +80,101 @@ AMBANG_LEMBAH = 18.0       # selisih kecerahan minimal agar piksel dianggap lemb
 BATAS_INTI_MIN = 0.03      # inti pisang minimal 3% luas objek
 BATAS_INTI_GABUNG = 0.30   # inti di bawah 30% median digabung ke pisang tetangga
 
+# Sisir yang sangat padat kadang masih menyisakan satu bagian besar berwarna
+# hijau/campuran setelah pemisahan pertama. Bagian seperti ini diperiksa lagi
+# dengan lembah yang lebih sensitif agar pisang hijau di dalamnya tidak ikut
+# terhitung sebagai satu buah.
+BATAS_LANJUT_MIN = 0.12    # bagian citra minimal untuk pemisahan lanjutan
+BATAS_LANJUT_MAKS = 0.36   # bagian citra maksimal untuk pemisahan lanjutan
+BATAS_HIJAU_LANJUT = 12.0  # persentase hijau minimal untuk pemisahan lanjutan
+
+# Penghitungan jumlah pisang memakai YOLO yang sudah di-fine-tune dengan
+# anotasi sendiri. MobileNet/classical tetap dipakai untuk menolak benda yang
+# bukan pisang; YOLO hanya menghitung pisang setelah gambar diterima.
+NAMA_MODEL_YOLO = "pisang_yolo.pt"
+KONFIDENSI_YOLO = 0.35
+IOU_YOLO = 0.5
+_MODEL_YOLO = None
+
 KLASIFIKASI_WARNA = {
     "Hijau": "Belum Matang",
     "Kuning": "Matang",
     "Cokelat": "Terlalu Matang",
     "Hitam": "Busuk",
 }
+
+# Warna yang dipakai sebagai penentu tampilan untuk setiap kelas.
+PENENTU_KELAS = {
+    "Belum Matang": "Hijau",
+    "Matang": "Kuning",
+    "Terlalu Matang": "Cokelat",
+    "Busuk": "Hitam",
+}
+
+
+def klasifikasikan_warna(persen):
+    """
+    Menentukan kematangan satu pisang dari komposisi warnanya.
+
+    Mengembalikan (kelas, warna_penentu). Urutan kematangan dipakai sebagai
+    pertimbangan: hijau -> kuning -> cokelat -> hitam. Hijau baru menang bila
+    unggul jelas atas kuning, sehingga pisang yang kuningnya hampir sama
+    banyak tidak langsung disebut belum matang.
+    """
+    hijau = persen.get("Hijau", 0.0)
+    kuning = persen.get("Kuning", 0.0)
+    cokelat = persen.get("Cokelat", 0.0)
+    hitam = persen.get("Hitam", 0.0)
+
+    # Hitam yang jelas mendominasi (atau sangat dominan) berarti busuk,
+    # bukan sekadar bayangan pada pisang kuning.
+    if (
+        (hitam >= BATAS_HITAM_KUAT
+         and hitam >= cokelat + 10.0
+         and hitam >= kuning + 20.0)
+        or (hitam >= BATAS_HITAM_DEKAT
+            and hitam >= cokelat + 10.0
+            and hitam >= kuning + 3.0)
+    ):
+        return "Busuk", "Hitam"
+
+    # Cokelat yang nyata, terutama bila kuningnya sudah tidak dominan,
+    # menandakan pisang terlalu matang.
+    if (
+        cokelat >= BATAS_COKLAT_MIN
+        and cokelat >= kuning - 15.0
+        and cokelat + hitam >= 40.0
+    ):
+        return "Terlalu Matang", "Cokelat"
+
+    # Hijau harus unggul jelas. Selisih kecil dengan kuning tidak cukup.
+    if hijau >= kuning + BATAS_SELISIH_HIJAU and hijau >= BATAS_HIJAU_MIN:
+        return "Belum Matang", "Hijau"
+
+    # Kuning yang cukup banyak dan tidak kalah jelas dari hijau -> matang.
+    if kuning >= BATAS_KUNING_MIN and kuning >= hijau - BATAS_SELISIH_HIJAU:
+        return "Matang", "Kuning"
+
+    warna = max(persen, key=persen.get)
+    return KLASIFIKASI_WARNA[warna], warna
+
+
+def penjelasan_warna(persen, warna):
+    """Teks pendek untuk menjelaskan warna penentu pada hasil."""
+    nilai = persen.get(warna, 0.0)
+    teks = (
+        f"Warna penentu {warna.lower()}, "
+        f"{angka(nilai, 1)}% dari area pisang."
+    )
+    if warna == "Kuning":
+        hijau = persen.get("Hijau", 0.0)
+        if hijau > 0.0 and hijau >= nilai - BATAS_SELISIH_HIJAU:
+            teks += (
+                f" Hijau {angka(hijau, 1)}%, selisihnya hanya "
+                f"{angka(abs(hijau - nilai), 1)} poin, jadi kuning yang dipakai."
+            )
+    return teks
+
 
 # Rentang HSV untuk setiap warna. Hitam memakai dua rentang: hitam pekat dan
 # hitam pudar (banyak pada kulit pisang busuk). Batas bawah V pada warna lain
@@ -819,7 +388,10 @@ def persentase_warna(hsv, mask_objek):
     return hasil, peta
 
 
-def pisah_sisir(gambar, hsv, mask_objek):
+def pisah_sisir(
+    gambar, hsv, mask_objek, lebar=None, ambang=None, batas_min=None,
+    batas_gabung=None,
+):
     """
     Memisahkan satu sisir (satu tandan) menjadi mask tiap pisang.
 
@@ -830,21 +402,24 @@ def pisah_sisir(gambar, hsv, mask_objek):
     Bila tidak ada minimal dua inti, objek dianggap satu pisang sehingga mask
     aslinya dikembalikan apa adanya.
     """
+    lebar = LEBAR_LEMBAH if lebar is None else lebar
+    ambang = AMBANG_LEMBAH if ambang is None else ambang
+    batas_min = BATAS_INTI_MIN if batas_min is None else batas_min
+    batas_gabung = BATAS_INTI_GABUNG if batas_gabung is None else batas_gabung
+
     luas_objek = cv2.countNonZero(mask_objek)
     if luas_objek == 0:
         return [mask_objek]
 
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (LEBAR_LEMBAH, LEBAR_LEMBAH)
-    )
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lebar, lebar))
     blackhat = cv2.morphologyEx(hsv[:, :, 2], cv2.MORPH_BLACKHAT, kernel)
-    _, lembah = cv2.threshold(blackhat, AMBANG_LEMBAH, 255, cv2.THRESH_BINARY)
+    _, lembah = cv2.threshold(blackhat, ambang, 255, cv2.THRESH_BINARY)
 
     sisa = cv2.bitwise_and(mask_objek, cv2.bitwise_not(lembah))
     sisa = cv2.morphologyEx(sisa, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     jumlah, label, statistik, _ = cv2.connectedComponentsWithStats(sisa)
 
-    batas_kecil = max(60, luas_objek * BATAS_INTI_MIN)
+    batas_kecil = max(60, luas_objek * batas_min)
     inti = [
         i for i in range(1, jumlah)
         if statistik[i, cv2.CC_STAT_AREA] >= batas_kecil
@@ -856,7 +431,7 @@ def pisah_sisir(gambar, hsv, mask_objek):
     median = float(np.median([statistik[i, cv2.CC_STAT_AREA] for i in inti]))
     inti = [
         i for i in inti
-        if statistik[i, cv2.CC_STAT_AREA] >= BATAS_INTI_GABUNG * median
+        if statistik[i, cv2.CC_STAT_AREA] >= batas_gabung * median
     ]
     if len(inti) < 2:
         return [mask_objek]
@@ -875,6 +450,38 @@ def pisah_sisir(gambar, hsv, mask_objek):
     return hasil or [mask_objek]
 
 
+def perbaiki_sisir_besar(gambar, hsv, bagian):
+    """
+    Pemisahan lanjutan untuk sisir yang sangat padat.
+
+    Pemisahan pertama memakai lembah yang lebih halus sehingga bagian hijau
+    atau campuran yang masih luas bisa tertinggal sebagai satu potongan besar.
+    Potongan dengan porsi citra dan kandungan hijau tertentu diperiksa lagi
+    memakai lembah yang lebih sensitif. Pisang yang sudah jelas matang/kuning
+    dibiarkan supaya tidak ikut terpecah.
+    """
+    if len(bagian) < 2:
+        return bagian
+
+    hasil = []
+    for b in bagian:
+        porsi = cv2.countNonZero(b) / float(b.size)
+        if BATAS_LANJUT_MIN <= porsi <= BATAS_LANJUT_MAKS:
+            persen, _ = persentase_warna(hsv, b)
+            if persen.get("Hijau", 0.0) >= BATAS_HIJAU_LANJUT:
+                dominan = max(persen, key=persen.get)
+                if dominan == "Hijau":
+                    params = (11, 6, 0.01, 0.2)
+                else:
+                    params = (13, 10, 0.01, 0.2)
+                sub = pisah_sisir(gambar, hsv, b, *params)
+                if len(sub) > 1:
+                    hasil.extend(sub)
+                    continue
+        hasil.append(b)
+    return hasil
+
+
 def ringkas_kematangan(daftar_pisang):
     """Jumlah pisang per tingkat kematangan, mis. '2 matang, 1 busuk'."""
     urutan = ["Belum Matang", "Matang", "Terlalu Matang", "Busuk"]
@@ -885,6 +492,35 @@ def ringkas_kematangan(daftar_pisang):
     return ", ".join(
         f"{jumlah[kelas]} {kelas.lower()}" for kelas in urutan if kelas in jumlah
     )
+
+
+def status_kematangan(daftar_pisang):
+    """
+    Ringkasan status untuk seluruh pisang dalam citra.
+
+    Bila semua pisang satu kelas: verdict 'Semua matang', 'Semua belum matang',
+    'Semua terlalu matang', atau 'Semua busuk'. Bila bercampur: verdict berisi
+    jumlah tiap kelas, mis. '6 belum matang, 5 matang'.
+
+    Mengembalikan (verdict, keterangan, kelas_seragam). kelas_seragam diisi
+    nama kelas hanya bila seluruh pisang berstatus sama.
+    """
+    if not daftar_pisang:
+        return "", "", ""
+    jumlah = {}
+    for objek in daftar_pisang:
+        kelas = objek["kematangan"]
+        jumlah[kelas] = jumlah.get(kelas, 0) + 1
+    ringkas = ringkas_kematangan(daftar_pisang)
+    if len(jumlah) == 1:
+        kelas = next(iter(jumlah))
+        teks = f"Semua {kelas.lower()}"
+        keterangan = (
+            f"{len(daftar_pisang)} pisang terdeteksi, semuanya {kelas.lower()}."
+        )
+        return teks, keterangan, kelas
+    keterangan = f"{len(daftar_pisang)} pisang terdeteksi: {ringkas}."
+    return ringkas, keterangan, ""
 
 
 def kelompok_sisir(daftar_pisang):
@@ -1005,6 +641,135 @@ def periksa_pisang(kontur, mask_objek, persentase):
         f"luas {angka(rasio_luas * 100, 0)}% dari citra (maks {angka(BATAS_LUAS_MAKS * 100, 0)}%)."
     )
     return alasan, ringkasan, aspek
+
+
+def muat_model_yolo():
+    """Memuat model YOLO hasil fine-tune bila tersedia."""
+    global _MODEL_YOLO
+    if _MODEL_YOLO is not None:
+        return _MODEL_YOLO
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), NAMA_MODEL_YOLO
+    )
+    if not os.path.exists(path):
+        return None
+    try:
+        from ultralytics import YOLO
+        _MODEL_YOLO = YOLO(path)
+        return _MODEL_YOLO
+    except Exception:
+        return None
+
+
+def kotak_yolo(gambar):
+    """
+    Mendeteksi kotak tiap pisang. Mengembalikan list berisi
+    {'bbox': (x, y, w, h), 'conf': keyakinan}, sudah diurutkan seperti
+    pembacaan teks: baris atas dulu, lalu kiri ke kanan.
+    """
+    model = muat_model_yolo()
+    if model is None:
+        return []
+    try:
+        hasil = model.predict(
+            gambar, conf=KONFIDENSI_YOLO, iou=IOU_YOLO, verbose=False
+        )[0]
+    except Exception:
+        return []
+
+    tinggi, lebar = gambar.shape[:2]
+    baris = max(tinggi * 0.30, 1.0)
+    kotak = []
+    for b in hasil.boxes:
+        x0, y0, x1, y1 = [float(v) for v in b.xyxy[0].tolist()]
+        x0, y0 = max(0.0, x0), max(0.0, y0)
+        x1, y1 = min(float(lebar), x1), min(float(tinggi), y1)
+        w, h = x1 - x0, y1 - y0
+        if w < lebar * 0.01 or h < tinggi * 0.01:
+            continue
+        kotak.append({
+            "bbox": (int(x0), int(y0), int(w), int(h)),
+            "conf": float(b.conf[0]),
+            "pusat_y": (y0 + y1) / 2,
+        })
+    kotak.sort(key=lambda k: (int(k["pusat_y"] / baris), k["bbox"][0]))
+    return kotak
+
+
+def kelompokkan_kotak(kotak, lebar, tinggi):
+    """
+    Kotak yang saling berdekatan dianggap berasal dari satu sisir.
+    Mengembalikan nomor sisir (1, 2, ...) untuk setiap kotak.
+    """
+    n = len(kotak)
+    induk = list(range(n))
+
+    def cari(i):
+        while induk[i] != i:
+            induk[i] = induk[induk[i]]
+            i = induk[i]
+        return i
+
+    def gabung(a, b):
+        ra, rb = cari(a), cari(b)
+        if ra != rb:
+            induk[rb] = ra
+
+    margin = 0.03 * max(lebar, tinggi)
+    for i in range(n):
+        x, y, w, h = kotak[i]["bbox"]
+        a = (x - margin, y - margin, x + w + margin, y + h + margin)
+        for j in range(i + 1, n):
+            x2, y2, w2, h2 = kotak[j]["bbox"]
+            b = (x2 - margin, y2 - margin, x2 + w2 + margin, y2 + h2 + margin)
+            if (a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]):
+                gabung(i, j)
+
+    peta = {}
+    hasil = []
+    for i in range(n):
+        akar = cari(i)
+        if akar not in peta:
+            peta[akar] = len(peta) + 1
+        hasil.append(peta[akar])
+    return hasil
+
+
+def pisang_dari_yolo(gambar, hsv, mask_pisang, kotak):
+    """Menyusun daftar pisang dari kotak YOLO; HSV tetap menilai warnanya."""
+    tinggi, lebar = mask_pisang.shape
+    sisir = kelompokkan_kotak(kotak, lebar, tinggi)
+    daftar = []
+    mask_gabung = np.zeros_like(mask_pisang)
+
+    for i, k in enumerate(kotak):
+        x, y, w, h = k["bbox"]
+        x1, y1 = min(lebar, x + w), min(tinggi, y + h)
+        mask_kotak = np.zeros_like(mask_pisang)
+        mask_kotak[y:y1, x:x1] = 255
+        mask_bagian = cv2.bitwise_and(mask_kotak, mask_pisang)
+        # Kotak YOLO kadang sedikit keluar dari mask warna (pisang sangat
+        # gelap/terang). Bila irisan mask kosong, pakai kotaknya apa adanya.
+        if cv2.countNonZero(mask_bagian) < 20:
+            mask_bagian = mask_kotak
+        mask_gabung = cv2.bitwise_or(mask_gabung, mask_bagian)
+
+        persen_satu, _ = persentase_warna(hsv, mask_bagian)
+        kematangan, dominan = klasifikasikan_warna(persen_satu)
+        daftar.append({
+            "nomor": len(daftar) + 1,
+            "objek": sisir[i],
+            "bagian": 0,
+            "jumlah_bagian": 1,
+            "bbox": (x, y, w, h),
+            "persentase": persen_satu,
+            "dominan": dominan,
+            "kematangan": kematangan,
+            "luas": cv2.countNonZero(mask_bagian),
+            "mask": mask_bagian,
+            "keyakinan": k["conf"],
+        })
+    return daftar, mask_gabung
 
 
 def deteksi_pisang(nama_file):
@@ -1292,47 +1057,98 @@ def deteksi_pisang(nama_file):
             "mendominasi dan bentuknya memanjang, jadi objek tetap diterima "
             "sebagai pisang busuk."
         )
+
+    # Sisir hijau yang belum matang sering dikenali sebagai terong atau tanaman
+    # lain. Bila bentuk dan warna sudah lolos, model yang ragu tidak boleh
+    # membatalkan sisir yang nyata: hijau + kuning dan terpecah jadi beberapa
+    # pisang. Benda hijau tunggal (terong, timun) tetap ditolak karena tidak
+    # terpecah menjadi sisir.
+    if (
+        not pisang
+        and pengenalan is not None
+        and pengenalan["peluang_pisang"] < AMBANG_TOLAK
+        and not alasan
+        and persentase["Hijau"] >= BATAS_HIJAU_MODEL_RAGU
+        and persentase["Kuning"] >= BATAS_KUNING_MODEL_RAGU
+    ):
+        mask_terbesar = mask_dari_kontur(kontur_terbesar, mask_pisang.shape)
+        if len(pisah_sisir(gambar, hsv, mask_terbesar)) >= BATAS_SISIR_MODEL_RAGU:
+            pisang = True
+            alasan_tolak = ""
+            ringkasan_periksa = (
+                "Lolos. Model kurang yakin, tetapi warna hijau/kuning dan "
+                "objek yang terpecah menjadi beberapa pisang menunjukkan ini "
+                "sisir pisang. " + ringkasan
+            )
+
     catat("Pemeriksaan pisang", ringkasan_periksa, gambar_kontur)
     if not pisang:
         raise BukanPisang(alasan_tolak, gambar, langkah)
 
-    # Warna dan kematangan dihitung untuk setiap pisang satu per satu.
-    # Kontur besar yang ternyata satu sisir dipecah dulu menjadi beberapa
-    # bagian, sehingga tiap pisang di dalam satu sisir dinilai sendiri.
-    daftar_pisang = []
-    banyak_sisir = 0
-    for nomor_objek, kontur_objek in enumerate(kandidat, 1):
-        mask_satu = mask_dari_kontur(kontur_objek, mask_pisang.shape)
-        porsi = cv2.countNonZero(mask_satu) / float(mask_satu.size)
-        if porsi >= BATAS_SISIR_LUAS:
-            bagian_sisir = pisah_sisir(gambar, hsv, mask_satu)
-        else:
-            bagian_sisir = [mask_satu]
-        if len(bagian_sisir) > 1:
-            banyak_sisir += 1
-        for bagian_ke, mask_bagian in enumerate(bagian_sisir, 1):
-            persen_satu, _ = persentase_warna(hsv, mask_bagian)
-            dominan_satu = max(persen_satu, key=persen_satu.get)
-            daftar_pisang.append({
-                "nomor": len(daftar_pisang) + 1,
-                "objek": nomor_objek,
-                "bagian": bagian_ke if len(bagian_sisir) > 1 else 0,
-                "jumlah_bagian": len(bagian_sisir),
-                "bbox": cv2.boundingRect(mask_bagian),
-                "persentase": persen_satu,
-                "dominan": dominan_satu,
-                "kematangan": KLASIFIKASI_WARNA[dominan_satu],
-                "luas": cv2.countNonZero(mask_bagian),
-                "mask": mask_bagian,
-            })
+    # Jumlah pisang dihitung oleh YOLO yang sudah di-fine-tune dengan anotasi
+    # sendiri. Bila model tidak tersedia atau gagal, pemisahan klasik dipakai.
+    kotak = kotak_yolo(gambar)
+    if kotak:
+        daftar_pisang, mask_objek = pisang_dari_yolo(
+            gambar, hsv, mask_pisang, kotak
+        )
+        banyak_sisir = 0
+        tambahan_lanjutan = 0
+        persentase, peta_warna = persentase_warna(hsv, mask_objek)
+        hasil_segmentasi = cv2.bitwise_and(gambar, gambar, mask=mask_objek)
+        conf = ", ".join(f"{k['conf']:.2f}" for k in kotak[:6])
+        catat(
+            "Deteksi YOLO",
+            f"Model {NAMA_MODEL_YOLO} menemukan {len(kotak)} kotak pisang "
+            f"(confidence ≥ {KONFIDENSI_YOLO:.2f}, NMS IoU {IOU_YOLO:.1f}). "
+            f"Keyakinan beberapa kotak: {conf}. Setiap kotak dinilai "
+            "kematangannya sendiri dengan HSV.",
+            tandai_pisang(gambar, daftar_pisang),
+        )
+    else:
+        # Warna dan kematangan dihitung untuk setiap pisang satu per satu.
+        # Kontur besar yang ternyata satu sisir dipecah dulu menjadi beberapa
+        # bagian, sehingga tiap pisang di dalam satu sisir dinilai sendiri.
+        daftar_pisang = []
+        banyak_sisir = 0
+        tambahan_lanjutan = 0
+        for nomor_objek, kontur_objek in enumerate(kandidat, 1):
+            mask_satu = mask_dari_kontur(kontur_objek, mask_pisang.shape)
+            porsi = cv2.countNonZero(mask_satu) / float(mask_satu.size)
+            if porsi >= BATAS_SISIR_LUAS:
+                bagian_sisir = pisah_sisir(gambar, hsv, mask_satu)
+                if len(bagian_sisir) > 1:
+                    bagian_awal = len(bagian_sisir)
+                    bagian_sisir = perbaiki_sisir_besar(gambar, hsv, bagian_sisir)
+                    tambahan_lanjutan += max(0, len(bagian_sisir) - bagian_awal)
+            else:
+                bagian_sisir = [mask_satu]
+            if len(bagian_sisir) > 1:
+                banyak_sisir += 1
+            for bagian_ke, mask_bagian in enumerate(bagian_sisir, 1):
+                persen_satu, _ = persentase_warna(hsv, mask_bagian)
+                kematangan_satu, dominan_satu = klasifikasikan_warna(persen_satu)
+                daftar_pisang.append({
+                    "nomor": len(daftar_pisang) + 1,
+                    "objek": nomor_objek,
+                    "bagian": bagian_ke if len(bagian_sisir) > 1 else 0,
+                    "jumlah_bagian": len(bagian_sisir),
+                    "bbox": cv2.boundingRect(mask_bagian),
+                    "persentase": persen_satu,
+                    "dominan": dominan_satu,
+                    "kematangan": kematangan_satu,
+                    "luas": cv2.countNonZero(mask_bagian),
+                    "mask": mask_bagian,
+                })
 
     gambar_tanda = tandai_pisang(gambar, daftar_pisang)
     if banyak_sisir:
         catat(
             "Pemisahan sisir",
             f"{banyak_sisir} objek besar ternyata satu sisir. Lembah gelap "
-            "antar-pisang (black-hat) dipakai sebagai batas, lalu watershed "
-            f"memisahkannya menjadi {len(daftar_pisang)} pisang yang dihitung "
+            "antar-pisang (black-hat) dipakai sebagai batas, lalu watershed"
+            + (" dan pemisahan lanjutan" if tambahan_lanjutan else "")
+            + f" memisahkannya menjadi {len(daftar_pisang)} pisang yang dihitung "
             f"satu per satu. {ringkas_sisir(daftar_pisang)}.",
             gambar_tanda,
         )
@@ -1341,7 +1157,7 @@ def deteksi_pisang(nama_file):
     for objek in daftar_pisang:
         teks = (
             f"Pisang {objek['nomor']}: {objek['kematangan']} "
-            f"(dominan {objek['dominan'].lower()}, "
+            f"(warna penentu {objek['dominan'].lower()}, "
             f"{angka(objek['persentase'][objek['dominan']], 1)}% dari pisang ini, "
             f"luas {angka(objek['luas'] / mask_objek.size * 100, 1)}% citra"
         )
@@ -1358,48 +1174,31 @@ def deteksi_pisang(nama_file):
         gambar_tanda,
     )
 
-    # Menentukan warna dominan gabungan dan kematangan keseluruhan.
+    # Status akhir diambil dari kematangan tiap pisang, bukan dari warna
+    # gabungan. Homogen -> "Semua matang"; campuran -> jumlah per kelas.
     warna_dominan = max(persentase, key=persentase.get)
-
-    if len(daftar_pisang) == 1:
-        kematangan = daftar_pisang[0]["kematangan"]
+    kematangan, keterangan_status, kelas_seragam = status_kematangan(
+        daftar_pisang
+    )
+    if kelas_seragam:
+        warna_dominan = PENENTU_KELAS.get(kelas_seragam, warna_dominan)
+        penjelasan = keterangan_status
+        if len(daftar_pisang) == 1:
+            penjelasan = (
+                penjelasan_warna(persentase, warna_dominan) + " " + penjelasan
+            )
         catat(
             "Klasifikasi kematangan",
-            f"Warna dominan adalah {warna_dominan.lower()} "
-            f"({angka(persentase[warna_dominan], 1)}% dari objek), maka pisang "
-            f"tergolong {kematangan.lower()}. Aturan: hijau = belum matang, "
-            "kuning = matang, cokelat = terlalu matang, hitam = busuk.",
-            hasil_segmentasi,
+            penjelasan + " Aturan: hijau = belum matang, kuning = matang, "
+            "cokelat = terlalu matang, hitam = busuk.",
+            hasil_segmentasi if len(daftar_pisang) == 1 else gambar_tanda,
         )
     else:
-        jumlah_kelas = {}
-        luas_kelas = {}
-        for objek in daftar_pisang:
-            kelas = objek["kematangan"]
-            jumlah_kelas[kelas] = jumlah_kelas.get(kelas, 0) + 1
-            luas_kelas[kelas] = luas_kelas.get(kelas, 0.0) + objek["luas"]
-        kematangan = sorted(
-            jumlah_kelas, key=lambda k: (-jumlah_kelas[k], -luas_kelas[k])
-        )[0]
-        sebaran = ", ".join(
-            f"{kelas.lower()} {jumlah_kelas[kelas]} pisang"
-            for kelas in sorted(
-                jumlah_kelas,
-                key=lambda k: (-jumlah_kelas[k], -luas_kelas[k]),
-            )
-        )
-        ringkasan_sisir = ringkas_sisir(daftar_pisang)
-        pembuka = (
-            ringkasan_sisir + "."
-            if jumlah_sisir(daftar_pisang)
-            else f"{len(daftar_pisang)} pisang terdeteksi: {sebaran}."
-        )
         catat(
-            "Klasifikasi kematangan",
-            f"{pembuka} Kematangan keseluruhan diambil dari kelas yang paling "
-            f"banyak muncul (bila jumlahnya sama, luas area menjadi penentu), "
-            f"yaitu {kematangan.lower()}. Aturan: hijau = belum matang, kuning = "
-            "matang, cokelat = terlalu matang, hitam = busuk.",
+            "Klasifikasi per pisang",
+            keterangan_status + " Setiap pisang dinilai sendiri dengan HSV. "
+            "Aturan: hijau = belum matang, kuning = matang, cokelat = "
+            "terlalu matang, hitam = busuk.",
             gambar_tanda,
         )
 
@@ -1501,7 +1300,10 @@ def ringkas_histogram(hist, n_obj):
     ]
 
 
-def info_citra(nama_file, gambar, segmentasi, mask, persentase, dominan, kematangan):
+def info_citra(
+    nama_file, gambar, segmentasi, mask, persentase, dominan, kematangan,
+    daftar=None,
+):
     """Mengembalikan (teks_sebelum, teks_sesudah, histogram)."""
     asli = cv2.imread(nama_file)          # citra mentah, sebelum diubah ukuran
     h0, w0, c0 = asli.shape
@@ -1575,6 +1377,14 @@ def info_citra(nama_file, gambar, segmentasi, mask, persentase, dominan, kematan
     cup_hsv, _, _ = potong(hsv, cx, cy)
     cup_seg, _, _ = potong(segmentasi, cx, cy)
 
+    klasifikasi_baris = []
+    if kematangan:
+        klasifikasi_baris.append(kv("Klasifikasi", kematangan))
+    if daftar:
+        klasifikasi_baris.append(
+            kv("Kematangan per pisang", ringkas_kematangan(daftar))
+        )
+
     sesudah = "\n\n".join([
         bagian(
             "1. Pengubahan ukuran",
@@ -1606,8 +1416,8 @@ def info_citra(nama_file, gambar, segmentasi, mask, persentase, dominan, kematan
         bagian(
             "5. Komposisi warna pada objek", *komposisi,
             "Jumlah piksel dihitung dari persentase.", "",
-            kv("Warna dominan", dominan),
-            kv("Klasifikasi", kematangan),
+            kv("Warna penentu", dominan),
+            *klasifikasi_baris,
         ),
         bagian("6. Rata-rata nilai sebelum dan sesudah segmentasi", *banding),
         bagian(
@@ -1629,11 +1439,8 @@ def info_citra(nama_file, gambar, segmentasi, mask, persentase, dominan, kematan
 #    Panggung foto gelap karena hasil segmentasi berlatar hitam.
 # ==========================================================
 
-INK, MUTED, GARIS = "#1F2529", "#6E767B", "#E4E8E9"
-PANEL, STAGE, STAGE_TEKS = "#FFFFFF", "#9CCDDB", "#2F5E6C"
-LATAR = "#CBC7CE"
-BIRU_MUDA = "#EAF6F8"
-BIRU_TUA = "#6FAEC2"
+INK, MUTED, GARIS = "#1C2124", "#5F6A71", "#D3D8DA"
+PANEL, STAGE, STAGE_TEKS = "#F2F4F3", "#1E2225", "#8E989E"
 
 WARNA_DATA = {
     "Hijau": "#7FA83A",
@@ -1641,120 +1448,63 @@ WARNA_DATA = {
     "Cokelat": "#7B4A24",
     "Hitam": "#2A2522",
 }
-WARNA_LAINNYA = "#DDE4E5"
+WARNA_LAINNYA = "#D9DDDE"
 
 PESAN_AWAL = "Mendukung berkas JPG, PNG, dan BMP."
 TEKS_KOSONG = "Buka foto pisang untuk melihat tingkat kematangannya."
 
 STYLE = Template("""
-QMainWindow { background: $LATAR; }
-QDialog { background: $PANEL; }
-QWidget#pusat { background: transparent; }
+QMainWindow, QDialog { background: $PANEL; }
+QFrame#stage { background: $STAGE; }
+QFrame#panel { background: $PANEL; border-left: 1px solid $GARIS; }
 
-QFrame#kartuBiru { background: $STAGE; border-radius: 26px; }
-QFrame#kartuPutih { background: $PANEL; border-radius: 26px; }
-QScrollArea#panelGulir { background: transparent; border: none; }
-QScrollArea#panelGulir QScrollBar:vertical {
-    background: transparent; width: 8px; margin: 10px 0;
-}
-QScrollArea#panelGulir QScrollBar::handle:vertical {
-    background: #C3CFD3; border-radius: 4px; min-height: 30px;
-}
-QScrollArea#panelGulir QScrollBar::handle:vertical:hover { background: #A9BABF; }
-QScrollArea#panelGulir QScrollBar::add-line:vertical,
-QScrollArea#panelGulir QScrollBar::sub-line:vertical { height: 0; }
-QScrollArea#panelGulir QScrollBar::add-page:vertical,
-QScrollArea#panelGulir QScrollBar::sub-page:vertical { background: transparent; }
-QFrame#kartuGambar { background: $BIRU_MUDA; border-radius: 18px; }
-QFrame#kepalaDialog { background: $BIRU_MUDA; border-radius: 16px; }
-QFrame#kotakPilihan { background: #F7F9F9; border-radius: 16px; }
+QLabel#area { color: $STAGE_TEKS; font-size: 13px; background: transparent; }
+QLabel#area[kosong="true"] { border: 1px solid #343A3E; }
+QLabel#caption { color: $STAGE_TEKS; font-size: 12px; }
 
-QLabel#sapaan { color: #4A5257; font-size: 11px; font-weight: 700; }
-QLabel#judulAplikasi { color: $INK; font-size: 26px; font-weight: 700; }
-QLabel#subjudul { color: #4F575C; font-size: 12px; }
-QLabel#chip {
-    background: $PANEL; color: $INK; font-size: 11px; font-weight: 700;
-    border-radius: 14px; padding: 7px 16px;
-}
-QLabel#chip[status="ok"] { background: #E1F0E4; color: #2B683D; }
-QLabel#chip[status="tolak"] { background: #F7DEDA; color: #8C3A2E; }
-QLabel#chipBiru {
-    background: rgba(255, 255, 255, 72%); color: #214C59;
-    font-size: 10px; font-weight: 700; border-radius: 12px; padding: 5px 12px;
-}
-QLabel#chipPisang {
-    background: #F0F4F4; color: #3C464B; font-size: 11px; font-weight: 600;
-    border-radius: 10px; padding: 5px 9px;
-}
-QLabel#chipPisang[kematangan="Belum Matang"] { background: #E8F0D8; color: #4C6A1C; }
-QLabel#chipPisang[kematangan="Matang"] { background: #FBF2CC; color: #7A6413; }
-QLabel#chipPisang[kematangan="Terlalu Matang"] { background: #F3E6DC; color: #7B4A24; }
-QLabel#chipPisang[kematangan="Busuk"] { background: #E7E6E5; color: #2A2522; }
-QLabel#petunjukBiru { color: $STAGE_TEKS; font-size: 11px; }
-QLabel#eyebrow { color: #7A8388; font-size: 10px; font-weight: 700; }
-
-QLabel#caption { color: $STAGE_TEKS; font-size: 12px; font-weight: 700; }
-
-QLabel#judulLangkah { color: $INK; font-size: 20px; font-weight: 700; }
-QLabel#ketLangkah { color: $STAGE_TEKS; font-size: 13px; }
+QLabel#judulLangkah { color: #F2F4F3; font-size: 18px; font-weight: 700; }
+QLabel#ketLangkah { color: #AEB7BC; font-size: 13px; }
 QListWidget#daftar {
-    background: rgba(255, 255, 255, 68%); border: none; border-radius: 16px;
-    color: #2C5A67; font-size: 12px; padding: 6px; outline: 0;
+    background: $STAGE; border: none; outline: 0;
+    color: #C3CBD0; font-size: 12px;
 }
-QListWidget#daftar::item { padding: 7px 8px; border-radius: 10px; }
-QListWidget#daftar::item:hover { background: rgba(255, 255, 255, 45%); }
-QListWidget#daftar::item:selected { background: #FFFFFF; color: $INK; }
-QListWidget#daftar QScrollBar:vertical { background: transparent; width: 8px; }
+QListWidget#daftar::item { padding: 5px 6px; border-radius: 4px; }
+QListWidget#daftar::item:hover { background: #2A3034; }
+QListWidget#daftar::item:selected { background: #394146; color: white; }
+QListWidget#daftar QScrollBar:vertical { background: $STAGE; width: 10px; }
 QListWidget#daftar QScrollBar::handle:vertical {
-    background: #7FB6C6; border-radius: 4px; min-height: 24px;
+    background: #3D454A; border-radius: 4px; min-height: 24px;
 }
 QListWidget#daftar QScrollBar::add-line:vertical,
 QListWidget#daftar QScrollBar::sub-line:vertical { height: 0; }
 
-QLabel#verdict { color: $INK; font-size: 34px; font-weight: 700; }
+QLabel#verdict { color: $INK; font-size: 30px; font-weight: 700; }
 QLabel#keterangan { color: $MUTED; font-size: 13px; }
-QLabel#namaWarna { color: #4A5257; font-size: 13px; }
-QLabel#nilaiWarna { color: $INK; font-size: 13px; font-weight: 600; }
-QLabel[tebal="true"] { color: $INK; font-weight: 700; }
+QLabel#namaWarna, QLabel#nilaiWarna { color: $INK; font-size: 13px; }
+QLabel[tebal="true"] { font-weight: 700; }
 
-QLabel#judulSimpan { color: $INK; font-size: 20px; font-weight: 700; }
+QLabel#judulSimpan { color: $INK; font-size: 18px; font-weight: 700; }
 QCheckBox { color: $INK; font-size: 13px; spacing: 8px; }
 QLineEdit {
-    background: #F7F9F9; color: $INK; border: 1px solid $GARIS;
-    border-radius: 10px; padding: 8px 11px; font-size: 13px;
-    selection-background-color: #CFE7EC; selection-color: $INK;
+    background: #FBFCFB; color: $INK; border: 1px solid $GARIS;
+    border-radius: 3px; padding: 7px 9px; font-size: 13px;
+    selection-background-color: #F6E39A; selection-color: $INK;
 }
-QLineEdit:focus { border-color: $BIRU_TUA; background: #FFFFFF; }
-QCheckBox::indicator:focus { outline: none; }
+QLineEdit:focus { border-color: #4A7BD0; }
 
-QPushButton#utama, QPushButton#biru, QPushButton#sekunder,
-QPushButton#halus {
-    border-radius: 20px; padding: 10px 16px; min-height: 20px;
+QPushButton#utama, QPushButton#sekunder {
+    border-radius: 4px; padding: 10px 16px; min-height: 20px;
     font-size: 13px; font-weight: 600;
 }
 QPushButton#utama { background: $INK; color: white; border: 2px solid $INK; }
 QPushButton#utama:hover { background: #343C41; border-color: #343C41; }
 QPushButton#utama:pressed { background: #0F1214; border-color: #0F1214; }
-QPushButton#utama:disabled {
-    background: #B9BFC1; border-color: #B9BFC1; color: #F1F3F3;
-}
-QPushButton#biru { background: $STAGE; color: #173B45; border: 2px solid $STAGE; }
-QPushButton#biru:hover { background: #8AC3D4; border-color: #8AC3D4; }
-QPushButton#biru:pressed { background: #79B5C7; border-color: #79B5C7; }
-QPushButton#biru:disabled {
-    background: #DCEBEE; border-color: #DCEBEE; color: #9CB2B7;
-}
 QPushButton#sekunder {
-    background: transparent; color: $INK; border: 2px solid #D8DEDF;
+    background: transparent; color: $INK; border: 2px solid #C4CACC;
 }
-QPushButton#sekunder:hover { background: #F0F4F4; }
-QPushButton#sekunder:pressed { background: #E6ECEC; }
-QPushButton#sekunder:disabled { color: #A9B1B4; border-color: #ECEFEF; }
-QPushButton#halus {
-    background: transparent; color: $MUTED; border: none;
-    padding: 6px 10px; font-weight: 500;
-}
-QPushButton#halus:hover { color: $INK; }
+QPushButton#sekunder:hover { background: #E6E9E8; }
+QPushButton#sekunder:pressed { background: #D9DDDC; }
+QPushButton#sekunder:disabled { color: #A3ACB1; border-color: #DEE2E3; }
 QPushButton:focus { border-color: #4A7BD0; }
 
 QTabWidget::pane { border: none; }
@@ -1767,25 +1517,18 @@ QTabBar::tab:selected {
     color: $INK; font-weight: 600; border-bottom: 2px solid $INK;
 }
 QPlainTextEdit#detail {
-    background: #F7F9F9; color: $INK; border: 1px solid $GARIS;
-    border-radius: 12px; padding: 10px;
-    selection-background-color: #CFE7EC; selection-color: $INK;
+    background: #FBFCFB; color: $INK; border: 1px solid $GARIS; padding: 10px;
+    selection-background-color: #F6E39A; selection-color: $INK;
 }
 
 QStatusBar {
-    background: transparent; color: #4F575C; font-size: 12px;
-    border: none;
+    background: $PANEL; color: $MUTED; font-size: 12px;
+    border-top: 1px solid $GARIS;
 }
 QStatusBar::item { border: none; }
-
-QToolTip {
-    background: $INK; color: #FFFFFF; border: none;
-    padding: 6px 9px; font-size: 11px;
-}
 """).substitute(
-    INK=INK, MUTED=MUTED, GARIS=GARIS, PANEL=PANEL, LATAR=LATAR,
-    STAGE=STAGE, STAGE_TEKS=STAGE_TEKS, BIRU_MUDA=BIRU_MUDA,
-    BIRU_TUA=BIRU_TUA,
+    INK=INK, MUTED=MUTED, GARIS=GARIS, PANEL=PANEL,
+    STAGE=STAGE, STAGE_TEKS=STAGE_TEKS,
 )
 
 
@@ -1884,10 +1627,13 @@ def laporan_hasil(data):
             kv("Sisir terdeteksi", f"{len(sisir)}"),
             kv("Isi tiap sisir", ringkas_sisir(daftar)),
         ]
+    if data.get("kematangan"):
+        baris.append(kv("Klasifikasi", data["kematangan"]))
+    if daftar:
+        baris.append(kv("Kematangan per pisang", ringkas_kematangan(daftar)))
     baris += [
-        kv("Klasifikasi", data["kematangan"]),
         kv(
-            "Warna dominan",
+            "Warna penentu",
             f"{dominan} ({angka(persentase[dominan], 1)}% dari area pisang)",
         ),
         "",
@@ -1918,7 +1664,7 @@ def laporan_hasil(data):
             baris += [
                 "",
                 judul,
-                kv("  Warna dominan", f"{objek['dominan']} "
+                kv("  Warna penentu", f"{objek['dominan']} "
                    f"({angka(persen[objek['dominan']], 1)}%)"),
                 kv("  Komposisi", komposisi or "-"),
                 kv("  Posisi kotak", f"x {x}, y {y}, {w} x {h} piksel"),
@@ -1994,26 +1740,30 @@ def buat_gambar_ringkasan(data):
     tengah("Hasil segmentasi", x2 + w2 / 2, y_caption, 0.45, 1, redup)
 
     y_kaki = y_gambar + h_gambar + 26 + 20
+    verdict = data.get("kematangan") or ""
+    if verdict:
+        tulis(verdict.upper(), margin, y_kaki + 10, 0.78, 2)
+    elif len(daftar) > 1:
+        jumlah = jumlah_sisir(daftar)
+        teks = (
+            f"{len(daftar)} PISANG DALAM {jumlah} SISIR"
+            if jumlah else f"{len(daftar)} PISANG TERDETEKSI"
+        )
+        tulis(teks, margin, y_kaki + 10, 0.78, 2)
+
     if len(daftar) > 1:
         jumlah = jumlah_sisir(daftar)
-        if jumlah:
-            tulis(
-                f"{len(daftar)} PISANG DALAM {jumlah} SISIR",
-                margin, y_kaki + 10, 0.78, 2,
-            )
-        else:
-            tulis(
-                f"{len(daftar)} PISANG TERDETEKSI", margin, y_kaki + 10, 0.78, 2
-            )
+        rincian = (
+            f"{len(daftar)} pisang dalam {jumlah} sisir"
+            if jumlah else f"{len(daftar)} pisang terdeteksi"
+        )
         tulis(
-            f"{ringkas_kematangan(daftar)} - kematangan keseluruhan "
-            f"{data['kematangan'].lower()}.",
+            f"{rincian} - {ringkas_kematangan(daftar)}.",
             margin + 2, y_kaki + 36, 0.45, 1, redup,
         )
-    else:
-        tulis(data["kematangan"].upper(), margin, y_kaki + 10, 0.78, 2)
+    elif verdict:
         tulis(
-            f"Warna dominan {dominan.lower()}, "
+            f"Warna penentu {dominan.lower()}, "
             f"{angka(persentase[dominan], 1)}% dari area pisang.",
             margin + 2, y_kaki + 36, 0.45, 1, redup,
         )
@@ -2058,122 +1808,40 @@ def buat_gambar_ringkasan(data):
 # 4. KOMPONEN
 # ==========================================================
 
-class AreaGambar(QWidget):
-    """
-    Pratinjau gambar dengan sudut membulat. Saat kursor di atasnya muncul
-    ajakan untuk mengganti gambar, dan klik membuka dialog pemilihan berkas.
-    """
+class AreaGambar(QLabel):
+    """Menampilkan gambar dengan rasio asli, menyesuaikan ukuran jendela."""
 
-    diklik = pyqtSignal()
-
-    def __init__(self, teks_kosong, bisa_diklik=True):
+    def __init__(self, teks_kosong):
         super().__init__()
         self._teks_kosong = teks_kosong
         self._pixmap = None
-        self._hover = False
-        self._sorot = False
-        self._bisa_diklik = bisa_diklik
-        self.setMinimumSize(220, 160)
+        self.setObjectName("area")
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(200, 150)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.setCursor(
-            Qt.PointingHandCursor if bisa_diklik else Qt.ArrowCursor
-        )
-        self.setMouseTracking(True)
         self.hapus()
 
     def set_gambar(self, pixmap):
         self._pixmap = pixmap
-        if self._bisa_diklik:
-            self.setToolTip("Klik untuk mengganti gambar")
-        self.update()
+        set_prop(self, "kosong", False)
+        self._perbarui()
 
     def hapus(self):
         self._pixmap = None
-        if self._bisa_diklik:
-            self.setToolTip("Klik untuk memilih gambar")
-        self.update()
+        self.clear()
+        self.setText(self._teks_kosong)
+        set_prop(self, "kosong", True)
 
-    def set_sorot(self, aktif):
-        """Sorotan saat berkas gambar diseret ke jendela."""
-        if self._sorot != aktif:
-            self._sorot = aktif
-            self.update()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._perbarui()
 
-    def enterEvent(self, event):
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self._bisa_diklik:
-            self.diklik.emit()
-        super().mouseReleaseEvent(event)
-
-    def _pil(self, p, teks, y):
-        huruf = p.font()
-        huruf.setPointSize(9)
-        huruf.setBold(True)
-        p.setFont(huruf)
-        lebar = p.fontMetrics().horizontalAdvance(teks) + 28
-        pil = QRectF((self.width() - lebar) / 2, y, lebar, 28)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 236))
-        p.drawRoundedRect(pil, 14, 14)
-        p.setPen(QColor("#173B45"))
-        p.drawText(pil, Qt.AlignCenter, teks)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        bentuk = QPainterPath()
-        bentuk.addRoundedRect(r, 16, 16)
-        p.fillPath(bentuk, QColor("#FFFFFF"))
-
+    def _perbarui(self):
         if self._pixmap is not None:
-            p.save()
-            p.setClipPath(bentuk)
-            skala = self._pixmap.scaled(
-                self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
-            p.drawPixmap(
-                int((self.width() - skala.width()) / 2),
-                int((self.height() - skala.height()) / 2),
-                skala,
-            )
-            p.restore()
-            if self._hover and self._bisa_diklik:
-                p.fillPath(bentuk, QColor(23, 59, 69, 45))
-                self._pil(p, "Klik untuk mengganti gambar", self.height() - 44)
-        else:
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor("#8FC3D3"), 1.4, Qt.DashLine))
-            p.drawRoundedRect(r.adjusted(7, 7, -7, -7), 12, 12)
-
-            huruf = p.font()
-            huruf.setPointSize(10)
-            p.setFont(huruf)
-            p.setPen(QColor("#3E6B7A"))
-            p.drawText(
-                r.adjusted(26, 16, -26, -44),
-                Qt.AlignCenter | Qt.TextWordWrap,
-                self._teks_kosong,
-            )
-            if self._hover and self._bisa_diklik:
-                self._pil(p, "Klik untuk memilih gambar", self.height() - 44)
-
-        if self._sorot:
-            p.setBrush(QColor(23, 59, 69, 30))
-            p.setPen(QPen(QColor("#173B45"), 2.2))
-            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 16, 16)
-            self._pil(p, "Lepaskan di sini", self.height() - 44)
+            self.setPixmap(self._pixmap.scaled(
+                self.width(), self.height(),
+                Qt.KeepAspectRatio, Qt.SmoothTransformation
+            ))
 
 
 class PanelTahapan(QWidget):
@@ -2193,22 +1861,21 @@ class PanelTahapan(QWidget):
 
         self.daftar = QListWidget()
         self.daftar.setObjectName("daftar")
-        self.daftar.setFixedWidth(220)
-        self.daftar.setIconSize(QSize(76, 52))
+        self.daftar.setFixedWidth(240)
+        self.daftar.setIconSize(QSize(84, 56))
         self.daftar.setSpacing(2)
         self.daftar.setWordWrap(True)
         self.daftar.setTextElideMode(Qt.ElideRight)
         self.daftar.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.daftar.currentRowChanged.connect(self._tampil)
-        self.daftar.setToolTip("Pilih tahap untuk melihat citra dan penjelasannya")
         tata.addWidget(self.daftar)
 
         kanan = QVBoxLayout()
         kanan.setSpacing(10)
         self.judul = label("", "judulLangkah", wrap=True)
-        self.area = AreaGambar("Belum ada tahapan proses.", bisa_diklik=False)
+        self.area = AreaGambar("Belum ada tahapan proses.")
         self.ket = label("", "ketLangkah", wrap=True)
-        self.nomor = label("", "petunjukBiru", rata=Qt.AlignCenter)
+        self.nomor = label("", "caption", rata=Qt.AlignCenter)
         kanan.addWidget(self.judul)
         kanan.addWidget(self.area, 1)
         kanan.addWidget(self.ket)
@@ -2263,8 +1930,7 @@ class JalurWarna(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setFixedHeight(16)
-        self.setToolTip("Komposisi warna pada area pisang")
+        self.setFixedHeight(40)
         self._persen, self._t = {}, 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(450)
@@ -2282,14 +1948,8 @@ class JalurWarna(QWidget):
         self._anim.stop()
         self._persen = dict(persen or {})
         if self._persen:
-            rincian = "\n".join(
-                f"{warna}  {angka(nilai, 1)}%"
-                for warna, nilai in self._persen.items()
-            )
-            self.setToolTip(f"Komposisi warna:\n{rincian}")
             self._anim.start()
         else:
-            self.setToolTip("Komposisi warna pada area pisang")
             self._t = 0.0
             self.update()
 
@@ -2298,7 +1958,7 @@ class JalurWarna(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect())
         bentuk = QPainterPath()
-        bentuk.addRoundedRect(r, 8, 8)
+        bentuk.addRoundedRect(r, 4, 4)
         p.setClipPath(bentuk)
         p.fillRect(r, QColor(WARNA_LAINNYA))
 
@@ -2314,8 +1974,8 @@ class BarisWarna:
 
     def __init__(self, grid, indeks, nama, kode):
         swatch = QLabel()
-        swatch.setFixedSize(10, 10)
-        swatch.setStyleSheet(f"background: {kode}; border-radius: 5px;")
+        swatch.setFixedSize(12, 12)
+        swatch.setStyleSheet(f"background: {kode}; border-radius: 2px;")
         self.nama = label(nama, "namaWarna")
         self.nilai = label("", "nilaiWarna", rata=Qt.AlignRight | Qt.AlignVCenter)
         for kolom, widget in enumerate((swatch, self.nama, self.nilai)):
@@ -2454,10 +2114,8 @@ class DialogDetail(QDialog):
         ), 1)
         tata.addWidget(GrafikHistogram(
             "Histogram Value (V) pada objek", hist["V"],
-            pita=[(0, AMBANG_GELAP, WARNA_DATA["Hitam"]),
-                  (AMBANG_GELAP + 1, BATAS_HITAM_V, "#6E6A66")],
-            garis=[(30, "V = 30"), (AMBANG_GELAP, "V = 55"),
-                   (BATAS_HITAM_V, "V = 90")],
+            pita=[(0, AMBANG_GELAP, WARNA_DATA["Hitam"])],
+            garis=[(30, "V = 30"), (AMBANG_GELAP, "V = 55")],
         ), 1)
         return halaman
 
@@ -2499,17 +2157,11 @@ class DialogSimpan(QDialog):
         tata.setContentsMargins(24, 20, 24, 20)
         tata.setSpacing(14)
 
-        kepala = QFrame()
-        kepala.setObjectName("kepalaDialog")
-        isi_kepala = QVBoxLayout(kepala)
-        isi_kepala.setContentsMargins(16, 14, 16, 14)
-        isi_kepala.setSpacing(3)
-        isi_kepala.addWidget(label("Simpan hasil analisis", "judulSimpan"))
-        isi_kepala.addWidget(label(
+        tata.addWidget(label("Simpan hasil analisis", "judulSimpan"))
+        tata.addWidget(label(
             f"Hasil untuk {data['nama_berkas']} akan disimpan sebagai berkas "
             "baru. Pilih bagian yang ingin disimpan.", "keterangan", wrap=True,
         ))
-        tata.addWidget(kepala)
 
         kisi = QGridLayout()
         kisi.setHorizontalSpacing(10)
@@ -2527,14 +2179,7 @@ class DialogSimpan(QDialog):
         kisi.addWidget(tombol("Pilih folder", "sekunder", self.pilih_folder), 1, 2)
         tata.addLayout(kisi)
 
-        kotak_pilihan = QFrame()
-        kotak_pilihan.setObjectName("kotakPilihan")
-        isi_pilihan = QVBoxLayout(kotak_pilihan)
-        isi_pilihan.setContentsMargins(14, 12, 14, 12)
-        isi_pilihan.setSpacing(8)
-        isi_pilihan.addWidget(label("YANG DISIMPAN", "eyebrow"))
-
-        self.kotak = {}
+        tata.addWidget(label("Yang disimpan", "namaWarna"))
         pilihan_awal = [
             ("laporan", "Laporan analisis (.txt)", True),
             ("ringkasan", "Kartu ringkasan hasil (.png)", True),
@@ -2542,21 +2187,22 @@ class DialogSimpan(QDialog):
             ("asli", "Gambar asli (.png)", False),
         ]
         if len(data.get("daftar_pisang") or []) > 1:
-            pilihan_awal.append(
-                ("berlabel", "Gambar berlabel: garis & nomor tiap pisang (.png)",
-                 True)
-            )
+            pilihan_awal.append((
+                "berlabel",
+                "Gambar berlabel: garis & nomor tiap pisang (.png)",
+                True,
+            ))
         pilihan_awal.append((
             "tahapan",
             f"Seluruh tahapan proses ({len(data['langkah'])} gambar .png)",
             False,
         ))
+        self.kotak = {}
         for kunci, teks, aktif in pilihan_awal:
             kotak = QCheckBox(teks)
             kotak.setChecked(aktif)
             self.kotak[kunci] = kotak
-            isi_pilihan.addWidget(kotak)
-        tata.addWidget(kotak_pilihan)
+            tata.addWidget(kotak)
 
         self.label_info = label("", "keterangan", wrap=True)
         tata.addWidget(self.label_info)
@@ -2588,7 +2234,7 @@ class DialogSimpan(QDialog):
             berkas.append((f"{dasar}_segmentasi.png", "segmentasi"))
         if "asli" in pilihan:
             berkas.append((f"{dasar}_asli.png", "asli"))
-        if "berlabel" in pilihan:
+        if "berlabel" in pilihan and self._data.get("gambar_tanda") is not None:
             berkas.append((f"{dasar}_berlabel.png", "berlabel"))
         if "tahapan" in pilihan:
             for i, tahap in enumerate(self._data["langkah"], 1):
@@ -2674,270 +2320,80 @@ class JendelaPisang(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Deteksi Kematangan Pisang")
-        self.resize(1200, 780)
-        self.setMinimumSize(1040, 700)
+        self.resize(1120, 700)
+        self.setMinimumSize(960, 640)
         self.setAcceptDrops(True)
 
         pusat = QWidget()
-        pusat.setObjectName("pusat")
         self.setCentralWidget(pusat)
+        utama = QHBoxLayout(pusat)
+        utama.setContentsMargins(0, 0, 0, 0)
+        utama.setSpacing(0)
 
-        luar = QVBoxLayout(pusat)
-        luar.setContentsMargins(26, 18, 26, 10)
-        luar.setSpacing(14)
-        luar.addLayout(self._buat_header())
-
-        badan = QHBoxLayout()
-        badan.setSpacing(18)
-        self.panggung = self._buat_panggung()
-        self.panel_hasil = self._buat_panel()
-        beri_bayangan(self.panggung, 40, 45)
-        beri_bayangan(self.panel_hasil, 40, 45)
-        badan.addWidget(self.panggung, 1)
-        badan.addWidget(self.panel_hasil)
-        luar.addLayout(badan, 1)
+        # Dua tampilan di area kiri: hasil (asli + segmentasi) dan tahapan proses
+        self.tumpuk = QStackedWidget()
+        self.tumpuk.addWidget(self._buat_panggung())
+        self.tumpuk.addWidget(self._buat_halaman_tahapan())
+        utama.addWidget(self.tumpuk, 1)
+        utama.addWidget(self._buat_panel())
 
         self.statusBar().setSizeGripEnabled(False)
         self.setStyleSheet(STYLE)
         self.reset_hasil()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        # Lebar panel berubah saat jendela diubah ukurannya, jadi tinggi teks
-        # yang dibungkus dihitung ulang setelah tata letak selesai.
-        if hasattr(self, "gulir_hasil"):
-            QTimer.singleShot(0, self._pas_tinggi_teks)
-
-    def _buat_header(self):
-        baris = QHBoxLayout()
-        baris.setSpacing(16)
-
-        kiri = QVBoxLayout()
-        kiri.setSpacing(3)
-        kiri.addWidget(label("HALO, SELAMAT DATANG", "sapaan"))
-        kiri.addWidget(label("Deteksi Kematangan Pisang", "judulAplikasi"))
-        kiri.addWidget(label(
-            "Unggah foto pisang dan lihat tingkat kematangannya dalam sekejap.",
-            "subjudul",
-        ))
-        baris.addLayout(kiri, 1)
-
-        self.chip_status = label("Siap menganalisis", "chip")
-        self.chip_status.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        kolom = QVBoxLayout()
-        kolom.addStretch(1)
-        kolom.addWidget(self.chip_status)
-        kolom.addStretch(1)
-        baris.addLayout(kolom)
-        return baris
-
-    def _set_chip(self, teks, status=None, tooltip=None):
-        self.chip_status.setText(teks)
-        set_prop(self.chip_status, "status", status or "")
-        self.chip_status.setToolTip(tooltip or "")
-
-    def _animasi_verdict(self):
-        self._anim_verdict.stop()
-        self._anim_verdict.setStartValue(0.0)
-        self._anim_verdict.setEndValue(1.0)
-        self._anim_verdict.start()
-
-    def _pas_tinggi_teks(self):
-        """Label ber-word-wrap butuh tinggi eksplisit agar tidak terpotong."""
-        # Lebar teks = lebar isi area gulir dikurangi margin panel (26 + 26).
-        lebar = self.gulir_hasil.viewport().width() - 52
-        if lebar < 120:
-            # Sebelum tata letak berjalan, pakai perkiraan lebar isi panel.
-            lebar = 382 - 8 - 52
-        for widget in (self.label_verdict, self.label_ket):
-            # Pastikan font dari stylesheet sudah terpasang sebelum diukur.
-            widget.ensurePolished()
-            kotak = widget.fontMetrics().boundingRect(
-                0, 0, lebar, 10000, Qt.TextWordWrap, widget.text()
-            )
-            widget.setFixedHeight(max(kotak.height(), widget.fontMetrics().height()) + 2)
-
-    def _tampil_chip_pisang(self, daftar):
-        """Menampilkan kematangan tiap pisang pada panel hasil."""
-        while self.grid_pisang.count():
-            item = self.grid_pisang.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
-
-        if not daftar or len(daftar) < 2:
-            self.bagian_pisang.setVisible(False)
-            return
-
-        jumlah = jumlah_sisir(daftar)
-        self.label_pisang.setText(
-            f"PISANG DALAM {jumlah} SISIR ({len(daftar)})"
-            if jumlah
-            else f"PISANG TERDETEKSI ({len(daftar)})"
-        )
-        for i, objek in enumerate(daftar):
-            chip = label(
-                f"Pisang {objek['nomor']} · {objek['kematangan']}", "chipPisang"
-            )
-            set_prop(chip, "kematangan", objek["kematangan"])
-            chip.setAlignment(Qt.AlignCenter)
-            chip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            keterangan = (
-                f"Dominan {objek['dominan'].lower()} "
-                f"{angka(objek['persentase'][objek['dominan']], 1)}%"
-            )
-            if objek.get("jumlah_bagian", 0) > 1:
-                keterangan += (
-                    f" · bagian {objek['bagian']} dari "
-                    f"{objek['jumlah_bagian']} pada sisir {objek['objek']}"
-                )
-            chip.setToolTip(keterangan)
-            baris, kolom = divmod(i, 2)
-            if i == len(daftar) - 1 and len(daftar) % 2:
-                self.grid_pisang.addWidget(chip, baris, 0, 1, 2)
-            else:
-                self.grid_pisang.addWidget(chip, baris, kolom)
-        self.bagian_pisang.setVisible(True)
-
     def _buat_panggung(self):
         panggung = QFrame()
-        panggung.setObjectName("kartuBiru")
-        tata = QVBoxLayout(panggung)
-        tata.setContentsMargins(18, 18, 18, 18)
-        tata.setSpacing(0)
+        panggung.setObjectName("stage")
+        tata = QHBoxLayout(panggung)
+        tata.setContentsMargins(28, 28, 28, 24)
+        tata.setSpacing(24)
 
-        # Dua tampilan di kartu biru: hasil (asli + segmentasi) dan tahapan
-        self.tumpuk = QStackedWidget()
-        self.tumpuk.addWidget(self._halaman_hasil())
-        self.tumpuk.addWidget(self._halaman_tahapan())
-        tata.addWidget(self.tumpuk)
+        self.area_asli = AreaGambar(
+            "Seret foto pisang ke sini,\natau pilih Buka gambar (Ctrl+O)"
+        )
+        self.area_segmentasi = AreaGambar("Hasil segmentasi tampil di sini")
+
+        for area, keterangan in (
+            (self.area_asli, "Asli"), (self.area_segmentasi, "Segmentasi")
+        ):
+            kolom = QVBoxLayout()
+            kolom.setSpacing(10)
+            kolom.addWidget(area, 1)
+            kolom.addWidget(label(keterangan, "caption", rata=Qt.AlignCenter))
+            tata.addLayout(kolom, 1)
         return panggung
 
-    def _halaman_hasil(self):
-        halaman = QWidget()
+    def _buat_halaman_tahapan(self):
+        halaman = QFrame()
+        halaman.setObjectName("stage")
         tata = QVBoxLayout(halaman)
-        tata.setContentsMargins(0, 0, 0, 0)
-        tata.setSpacing(14)
-
-        atas = QHBoxLayout()
-        atas.setSpacing(8)
-        atas.addWidget(label("PRATINJAU CITRA", "chipBiru"))
-        atas.addStretch(1)
-        atas.addWidget(label(
-            "Seret & lepas foto · klik gambar untuk memilih berkas",
-            "petunjukBiru",
-        ))
-        tata.addLayout(atas)
-
-        baris = QHBoxLayout()
-        baris.setSpacing(14)
-        self.caption_gambar = {}
-        for atribut, judul, kosong in (
-            (
-                "area_asli", "Citra asli",
-                "Seret foto pisang ke sini,\natau klik untuk memilih gambar "
-                "(Ctrl+O)",
-            ),
-            (
-                "area_segmentasi", "Hasil segmentasi",
-                "Hasil segmentasi tampil di sini setelah foto dianalisis",
-            ),
-        ):
-            kartu = QFrame()
-            kartu.setObjectName("kartuGambar")
-            isi = QVBoxLayout(kartu)
-            isi.setContentsMargins(10, 10, 10, 10)
-            isi.setSpacing(8)
-
-            area = AreaGambar(kosong)
-            area.diklik.connect(self.pilih_gambar)
-            setattr(self, atribut, area)
-            isi.addWidget(area, 1)
-            self.caption_gambar[atribut] = label(judul, "caption")
-            isi.addWidget(self.caption_gambar[atribut], 0, Qt.AlignCenter)
-            baris.addWidget(kartu, 1)
-        tata.addLayout(baris, 1)
-        return halaman
-
-    def _halaman_tahapan(self):
-        halaman = QWidget()
-        tata = QVBoxLayout(halaman)
-        tata.setContentsMargins(0, 0, 0, 0)
-        tata.setSpacing(14)
-
-        atas = QHBoxLayout()
-        atas.setSpacing(8)
-        atas.addWidget(label("TAHAPAN PROSES", "chipBiru"))
-        atas.addStretch(1)
-        atas.addWidget(label(
-            "Pilih tahap di kiri · panah atas/bawah untuk berpindah",
-            "petunjukBiru",
-        ))
-        tata.addLayout(atas)
-
+        tata.setContentsMargins(28, 28, 28, 24)
         self.panel_tahapan = PanelTahapan()
-        tata.addWidget(self.panel_tahapan, 1)
+        tata.addWidget(self.panel_tahapan)
         return halaman
 
     def _buat_panel(self):
-        # Kartu putih dengan lebar tetap. Bagian informasi bisa lebih tinggi
-        # daripada jendela (mis. pada 1040 x 700), jadi bagian itu digulir
-        # sendiri, sedangkan tombol aksi tetap terlihat di bawah kartu.
         panel = QFrame()
-        panel.setObjectName("kartuPutih")
-        panel.setFixedWidth(382)
-        luar = QVBoxLayout(panel)
-        luar.setContentsMargins(0, 0, 0, 0)
-        luar.setSpacing(0)
-
-        isi = QWidget()
-        tata = QVBoxLayout(isi)
-        tata.setContentsMargins(26, 24, 26, 12)
+        panel.setObjectName("panel")
+        panel.setFixedWidth(330)
+        tata = QVBoxLayout(panel)
+        tata.setContentsMargins(28, 28, 28, 24)
         tata.setSpacing(0)
 
-        tata.addWidget(label("HASIL DETEKSI", "eyebrow"))
-        tata.addSpacing(6)
         self.label_verdict = label("", "verdict", wrap=True)
-        self._efek_verdict = QGraphicsOpacityEffect(self.label_verdict)
-        self.label_verdict.setGraphicsEffect(self._efek_verdict)
-        self._anim_verdict = QPropertyAnimation(
-            self._efek_verdict, b"opacity", self
-        )
-        self._anim_verdict.setDuration(320)
-        self._anim_verdict.setStartValue(0.0)
-        self._anim_verdict.setEndValue(1.0)
-        self._anim_verdict.setEasingCurve(QEasingCurve.OutCubic)
         self.label_ket = label("", "keterangan", wrap=True)
-        tata.addWidget(self.label_verdict)
-        tata.addSpacing(6)
-        tata.addWidget(self.label_ket)
-
-        # Daftar kematangan tiap pisang (muncul bila lebih dari satu pisang)
-        self.bagian_pisang = QWidget()
-        isi_pisang = QVBoxLayout(self.bagian_pisang)
-        isi_pisang.setContentsMargins(0, 12, 0, 0)
-        isi_pisang.setSpacing(7)
-        self.label_pisang = label("PISANG TERDETEKSI", "eyebrow")
-        isi_pisang.addWidget(self.label_pisang)
-        self.grid_pisang = QGridLayout()
-        self.grid_pisang.setHorizontalSpacing(6)
-        self.grid_pisang.setVerticalSpacing(6)
-        self.grid_pisang.setColumnStretch(0, 1)
-        self.grid_pisang.setColumnStretch(1, 1)
-        isi_pisang.addLayout(self.grid_pisang)
-        self.bagian_pisang.setVisible(False)
-        tata.addWidget(self.bagian_pisang)
-        tata.addSpacing(22)
-
-        tata.addWidget(label("KOMPOSISI WARNA", "eyebrow"))
-        tata.addSpacing(10)
         self.jalur = JalurWarna()
+
+        tata.addWidget(self.label_verdict)
+        tata.addSpacing(8)
+        tata.addWidget(self.label_ket)
+        tata.addSpacing(32)
         tata.addWidget(self.jalur)
-        tata.addSpacing(10)
+        tata.addSpacing(16)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(9)
+        grid.setVerticalSpacing(10)
         grid.setColumnStretch(1, 1)
         self.baris = {
             warna: BarisWarna(grid, i, warna, kode)
@@ -2948,61 +2404,24 @@ class JendelaPisang(QMainWindow):
         tata.addLayout(grid)
         tata.addStretch(1)
 
-        gulir = QScrollArea()
-        gulir.setObjectName("panelGulir")
-        gulir.setFrameShape(QFrame.NoFrame)
-        gulir.setWidgetResizable(True)
-        gulir.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        gulir.viewport().setAutoFillBackground(False)
-        # Viewport area gulir punya warna latar sendiri; dibuat transparan agar
-        # kartu putih di belakangnya tetap terlihat sampai ke sudut membulat.
-        gulir.setStyleSheet(
-            "QScrollArea { background: transparent; border: none; }"
-            "QScrollArea > QWidget > QWidget { background: transparent; }"
-        )
-        gulir.setWidget(isi)
-        self.gulir_hasil = gulir
-        luar.addWidget(gulir, 1)
-
-        kaki = QWidget()
-        bawah = QVBoxLayout(kaki)
-        bawah.setContentsMargins(26, 4, 26, 22)
-        bawah.setSpacing(0)
-
         self.tombol_tahapan = tombol(
             "Tahapan proses", "sekunder", self.ganti_tampilan, "Ctrl+T"
         )
-        self.tombol_tahapan.setToolTip("Lihat seluruh tahap pengolahan citra")
         self.tombol_detail = tombol(
             "Detail citra", "sekunder", self.buka_detail, "Ctrl+D"
         )
-        self.tombol_detail.setToolTip("Statistik dan histogram citra")
         self.tombol_simpan = tombol(
-            "Simpan hasil", "biru", self.simpan_hasil, "Ctrl+S"
+            "Simpan hasil", "sekunder", self.simpan_hasil, "Ctrl+S"
         )
-        self.tombol_simpan.setToolTip("Simpan laporan dan gambar hasil analisis")
-
-        tombol_buka = tombol(
-            "Buka gambar", "utama", self.pilih_gambar, "Ctrl+O"
-        )
-        tombol_buka.setToolTip("Pilih berkas gambar (Ctrl+O)")
-        bawah.addWidget(tombol_buka)
-        bawah.addSpacing(8)
-        bawah.addWidget(self.tombol_simpan)
-        bawah.addSpacing(8)
-
-        baris = QHBoxLayout()
-        baris.setSpacing(10)
-        baris.addWidget(self.tombol_tahapan, 1)
-        baris.addWidget(self.tombol_detail, 1)
-        bawah.addLayout(baris)
-        bawah.addSpacing(2)
-        bawah.addWidget(
-            tombol("Bersihkan hasil", "halus", self.reset_hasil),
-            0, Qt.AlignCenter,
-        )
-
-        luar.addWidget(kaki)
+        for widget in (
+            tombol("Buka gambar", "utama", self.pilih_gambar, "Ctrl+O"),
+            self.tombol_tahapan,
+            self.tombol_detail,
+            self.tombol_simpan,
+            tombol("Bersihkan", "sekunder", self.reset_hasil),
+        ):
+            tata.addWidget(widget)
+            tata.addSpacing(8)
         return panel
 
     # ---------- Seret dan lepas ----------
@@ -3016,15 +2435,9 @@ class JendelaPisang(QMainWindow):
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls() and self._ambil_path(event.mimeData()):
-            self.area_asli.set_sorot(True)
             event.acceptProposedAction()
 
-    def dragLeaveEvent(self, event):
-        self.area_asli.set_sorot(False)
-        super().dragLeaveEvent(event)
-
     def dropEvent(self, event):
-        self.area_asli.set_sorot(False)
         path = self._ambil_path(event.mimeData())
         if path:
             self.proses(path)
@@ -3048,17 +2461,11 @@ class JendelaPisang(QMainWindow):
             self.tampilkan_bukan_pisang(e, nama_file)
             return
         except Exception as e:
-            self._set_chip("Gagal memproses", "tolak", str(e))
             QMessageBox.warning(self, "Gambar tidak bisa diproses", str(e))
             return
 
-        banyak = len(daftar_pisang) > 1
-        self.area_asli.set_gambar(
-            numpy_ke_pixmap(gambar_tanda if banyak else gambar)
-        )
-        self.caption_gambar["area_asli"].setText(
-            "Citra asli (bernomor)" if banyak else "Citra asli"
-        )
+        tampil_asli = gambar_tanda if len(daftar_pisang) > 1 else gambar
+        self.area_asli.set_gambar(numpy_ke_pixmap(tampil_asli))
         self.area_segmentasi.set_gambar(numpy_ke_pixmap(segmentasi))
 
         for warna, nilai in persentase.items():
@@ -3067,29 +2474,13 @@ class JendelaPisang(QMainWindow):
         self.baris["Lainnya"].isi(f"{angka(sisa, 1)}%")
         self.jalur.atur(persentase)
 
-        if banyak:
-            banyak_sisir = jumlah_sisir(daftar_pisang)
-            self.label_verdict.setText(
-                f"{len(daftar_pisang)} pisang dalam {banyak_sisir} sisir"
-                if banyak_sisir
-                else f"{len(daftar_pisang)} pisang terdeteksi"
-            )
-            ringkasan = ringkas_sisir(daftar_pisang) or ringkas_kematangan(
-                daftar_pisang
-            )
-            self.label_ket.setText(
-                f"{ringkasan}. Warna dominan gabungan "
-                f"{dominan.lower()} ({angka(persentase[dominan], 1)}%)."
-            )
+        verdict, keterangan_status, _ = status_kematangan(daftar_pisang)
+        self.label_verdict.setText(verdict)
+        rincian_sisir = ringkas_sisir(daftar_pisang)
+        if rincian_sisir:
+            self.label_ket.setText(f"{keterangan_status} {rincian_sisir}.")
         else:
-            self.label_verdict.setText(kematangan)
-            self.label_ket.setText(
-                f"Warna dominan {dominan.lower()}, "
-                f"{angka(persentase[dominan], 1)}% dari area pisang."
-            )
-        self._tampil_chip_pisang(daftar_pisang)
-        self._pas_tinggi_teks()
-        self._animasi_verdict()
+            self.label_ket.setText(keterangan_status)
 
         # Tahapan proses ditampilkan di tampilan kedua
         self.panel_tahapan.set_langkah(langkah)
@@ -3100,7 +2491,7 @@ class JendelaPisang(QMainWindow):
         try:
             self.info = info_citra(
                 nama_file, gambar, segmentasi, mask,
-                persentase, dominan, kematangan
+                persentase, dominan, kematangan, daftar_pisang
             )
         except Exception as e:
             self.info = (f"Detail citra tidak bisa dibuat: {e}",) * 2 + (None,)
@@ -3111,23 +2502,20 @@ class JendelaPisang(QMainWindow):
             "nama_file": nama_file,
             "nama_berkas": self.nama_berkas,
             "gambar": gambar,
-            "gambar_tanda": gambar_tanda,
             "segmentasi": segmentasi,
             "persentase": persentase,
             "dominan": dominan,
             "kematangan": kematangan,
             "mask": mask,
             "langkah": langkah,
-            "daftar_pisang": daftar_pisang,
             "info": self.info,
+            "daftar_pisang": daftar_pisang,
+            "gambar_tanda": gambar_tanda,
         }
         self.tombol_simpan.setEnabled(True)
-        self._set_chip("Selesai dianalisis", "ok", self.nama_berkas)
-        self._tampilan_hasil()
 
-        jumlah = f"{len(daftar_pisang)} pisang, " if banyak else ""
         self.statusBar().showMessage(
-            f"{self.nama_berkas}  ({jumlah}dianalisis pada "
+            f"{self.nama_berkas}  (dianalisis pada "
             f"{gambar.shape[1]}×{gambar.shape[0]} piksel, "
             f"{len(langkah)} tahap proses)"
         )
@@ -3141,10 +2529,6 @@ class JendelaPisang(QMainWindow):
             baris.isi("")
         self.label_verdict.setText("Bukan pisang")
         self.label_ket.setText(e.alasan)
-        self._tampil_chip_pisang([])
-        self.caption_gambar["area_asli"].setText("Citra asli")
-        self._pas_tinggi_teks()
-        self._animasi_verdict()
 
         # Tahapan tetap bisa dilihat untuk menelusuri alasan penolakan
         self.panel_tahapan.set_langkah(e.langkah)
@@ -3153,10 +2537,6 @@ class JendelaPisang(QMainWindow):
         self.tombol_detail.setEnabled(False)
         self.hasil = None
         self.tombol_simpan.setEnabled(False)
-        self._set_chip(
-            "Bukan pisang", "tolak", os.path.basename(nama_file)
-        )
-        self._tampilan_hasil()
         self.statusBar().showMessage(
             f"{os.path.basename(nama_file)}  (tidak dikenali sebagai pisang)"
         )
@@ -3198,17 +2578,12 @@ class JendelaPisang(QMainWindow):
         self.jalur.atur()
         for baris in self.baris.values():
             baris.isi("")
-        self.label_verdict.setText("Belum ada foto")
+        self.label_verdict.setText("Belum ada gambar")
         self.label_ket.setText(TEKS_KOSONG)
-        self._tampil_chip_pisang([])
-        self.caption_gambar["area_asli"].setText("Citra asli")
-        self._pas_tinggi_teks()
-        self._efek_verdict.setOpacity(1.0)
         self.info, self.nama_berkas = None, ""
         self.tombol_detail.setEnabled(False)
         self.hasil = None
         self.tombol_simpan.setEnabled(False)
-        self._set_chip("Siap menganalisis")
         self.statusBar().showMessage(PESAN_AWAL)
 
 
