@@ -60,11 +60,20 @@ BATAS_SISIR_MODEL_RAGU = 2     # jumlah pisang minimal hasil pemisahan sisir
 # dan kuning bisa hampir seimbang (misalnya 44,9% vs 42,7%). Hijau baru
 # menang bila unggul jelas; kuning yang nyata tetap dihitung matang.
 BATAS_SELISIH_HIJAU = 6.0      # hijau harus unggul sekian poin atas kuning
-BATAS_HIJAU_MIN = 25.0         # hijau harus cukup banyak untuk disebut belum matang
+BATAS_HIJAU_MIN = 24.0         # hijau harus cukup banyak untuk disebut belum matang
 BATAS_KUNING_MIN = 12.0        # kuning cukup untuk disebut matang
 BATAS_COKLAT_MIN = 30.0        # cokelat cukup untuk disebut terlalu matang
 BATAS_HITAM_KUAT = 40.0        # hitam sangat dominan -> busuk
 BATAS_HITAM_DEKAT = 35.0       # hitam jelas terbesar -> tetap busuk
+BATAS_HIJAU_BUSUK = 5.0        # hijau hampir hilang baru boleh langsung busuk
+
+# Pisang yang masih hijau sering punya kuning lebih banyak dari bayangannya.
+# Hijau tetap menang sampai kuningnya melebihi hijau sejumlah ini.
+BATAS_LEBIH_KUNING = 32.0      # hijau rendah: kuning boleh unggul 32 poin
+BATAS_LEBIH_KUNING_HIJAU = 30.0  # hijau sedang: kuning maksimal unggul 30 poin
+BATAS_HIJAU_SEDANG = 30.0      # batas pemakaian toleransi yang lebih ketat
+BATAS_HIJAU_TINGGI = 45.0      # hijau tinggi dengan kuning hampir sama -> matang
+BATAS_SELISIH_HAMPIR = 10.0    # "hampir sama" pada hijau tinggi
 
 # Satu pisang minimal seluas ini (% citra) agar bintik atau noise tidak ikut
 # dihitung sebagai pisang tersendiri.
@@ -92,8 +101,8 @@ BATAS_HIJAU_LANJUT = 12.0  # persentase hijau minimal untuk pemisahan lanjutan
 # anotasi sendiri. MobileNet/classical tetap dipakai untuk menolak benda yang
 # bukan pisang; YOLO hanya menghitung pisang setelah gambar diterima.
 NAMA_MODEL_YOLO = "pisang_yolo.pt"
-KONFIDENSI_YOLO = 0.35
-IOU_YOLO = 0.5
+KONFIDENSI_YOLO = 0.25
+IOU_YOLO = 0.40
 _MODEL_YOLO = None
 
 KLASIFIKASI_WARNA = {
@@ -117,24 +126,27 @@ def klasifikasikan_warna(persen):
     Menentukan kematangan satu pisang dari komposisi warnanya.
 
     Mengembalikan (kelas, warna_penentu). Urutan kematangan dipakai sebagai
-    pertimbangan: hijau -> kuning -> cokelat -> hitam. Hijau baru menang bila
-    unggul jelas atas kuning, sehingga pisang yang kuningnya hampir sama
-    banyak tidak langsung disebut belum matang.
+    pertimbangan: hijau -> kuning -> cokelat -> hitam. Hijau yang nyata masih
+    dihitung belum matang walaupun kuningnya lebih luas, kecuali hijau itu
+    sudah tinggi dan kuningnya hampir sama banyak.
     """
     hijau = persen.get("Hijau", 0.0)
     kuning = persen.get("Kuning", 0.0)
     cokelat = persen.get("Cokelat", 0.0)
     hitam = persen.get("Hitam", 0.0)
 
-    # Hitam yang jelas mendominasi (atau sangat dominan) berarti busuk,
-    # bukan sekadar bayangan pada pisang kuning.
+    # Hitam yang jelas mendominasi berarti busuk. Hijau yang masih terlihat
+    # menandakan bayangan pada kulit, jadi tidak langsung dianggap busuk.
     if (
-        (hitam >= BATAS_HITAM_KUAT
-         and hitam >= cokelat + 10.0
-         and hitam >= kuning + 20.0)
-        or (hitam >= BATAS_HITAM_DEKAT
-            and hitam >= cokelat + 10.0
-            and hitam >= kuning + 3.0)
+        (
+            (hitam >= BATAS_HITAM_KUAT
+             and hitam >= cokelat + 10.0
+             and hitam >= kuning + 20.0)
+            or (hitam >= BATAS_HITAM_DEKAT
+                and hitam >= cokelat + 10.0
+                and hitam >= kuning + 3.0)
+        )
+        and hijau < BATAS_HIJAU_BUSUK
     ):
         return "Busuk", "Hitam"
 
@@ -147,13 +159,34 @@ def klasifikasikan_warna(persen):
     ):
         return "Terlalu Matang", "Cokelat"
 
-    # Hijau harus unggul jelas. Selisih kecil dengan kuning tidak cukup.
-    if hijau >= kuning + BATAS_SELISIH_HIJAU and hijau >= BATAS_HIJAU_MIN:
+    # Hijau yang cukup banyak tetap belum matang walaupun kuningnya lebih
+    # luas. Toleransi kuning sedikit lebih longgar pada pisang yang hijaunya
+    # masih rendah; pada hijau sedang/sedang naik, batasnya diperketat agar
+    # pisang yang sudah banyak menguning tetap dihitung matang.
+    batas_kuning = (
+        BATAS_LEBIH_KUNING
+        if hijau < BATAS_HIJAU_SEDANG
+        else BATAS_LEBIH_KUNING_HIJAU
+    )
+    # Pengecualian: bila hijau sudah tinggi dan kuningnya hampir sama,
+    # kuning yang dipakai (pisang seperti ini sudah berubah warna).
+    if (
+        hijau >= BATAS_HIJAU_MIN
+        and kuning <= hijau + batas_kuning
+        and not (
+            hijau >= BATAS_HIJAU_TINGGI
+            and kuning >= hijau - BATAS_SELISIH_HAMPIR
+        )
+    ):
         return "Belum Matang", "Hijau"
 
     # Kuning yang cukup banyak dan tidak kalah jelas dari hijau -> matang.
     if kuning >= BATAS_KUNING_MIN and kuning >= hijau - BATAS_SELISIH_HIJAU:
         return "Matang", "Kuning"
+
+    # Sisa pisang sangat gelap: masih ada hijau yang nyata, jadi belum matang.
+    if hijau > 0.0 and hijau >= kuning and hijau >= cokelat:
+        return "Belum Matang", "Hijau"
 
     warna = max(persen, key=persen.get)
     return KLASIFIKASI_WARNA[warna], warna
@@ -512,14 +545,14 @@ def status_kematangan(daftar_pisang):
         kelas = objek["kematangan"]
         jumlah[kelas] = jumlah.get(kelas, 0) + 1
     ringkas = ringkas_kematangan(daftar_pisang)
+    keterangan = (
+        "Satu pisang terdeteksi."
+        if len(daftar_pisang) == 1
+        else f"{len(daftar_pisang)} pisang terdeteksi."
+    )
     if len(jumlah) == 1:
         kelas = next(iter(jumlah))
-        teks = f"Semua {kelas.lower()}"
-        keterangan = (
-            f"{len(daftar_pisang)} pisang terdeteksi, semuanya {kelas.lower()}."
-        )
-        return teks, keterangan, kelas
-    keterangan = f"{len(daftar_pisang)} pisang terdeteksi: {ringkas}."
+        return f"Semua {kelas.lower()}", keterangan, kelas
     return ringkas, keterangan, ""
 
 
@@ -543,21 +576,18 @@ def daftar_sisir(daftar_pisang):
 
 def ringkas_sisir(daftar_pisang):
     """
-    Ringkasan isi tiap sisir yang terpecah, mis.
-    'Satu sisir berisi 7 pisang: 4 belum matang, 3 matang'.
+    Ringkasan jumlah pisang pada sisir yang terpecah, mis.
+    'Satu sisir berisi 7 pisang'. Status kematangan tidak diulang di sini
+    karena sudah tampil sekali pada verdict/Klasifikasi.
     String kosong bila tidak ada sisir yang terpecah.
     """
     kelompok = daftar_sisir(daftar_pisang)
     if not kelompok:
         return ""
     if len(kelompok) == 1:
-        isi = kelompok[0]
-        return (
-            f"Satu sisir berisi {len(isi)} pisang: "
-            f"{ringkas_kematangan(isi)}"
-        )
+        return f"Satu sisir berisi {len(kelompok[0])} pisang"
     return "; ".join(
-        f"Sisir {i} berisi {len(isi)} pisang: {ringkas_kematangan(isi)}"
+        f"Sisir {i} berisi {len(isi)} pisang"
         for i, isi in enumerate(kelompok, 1)
     )
 
@@ -1019,8 +1049,9 @@ def deteksi_pisang(nama_file):
         hasil_segmentasi,
     )
 
-    # Persentase warna dihitung pada gabungan seluruh objek pisang. Hasil ini
-    # dipakai untuk ringkasan keseluruhan; tiap pisang juga dihitung sendiri.
+    # Persentase warna dihitung pada gabungan seluruh objek pisang untuk
+    # jalur warna, warna penentu, dan penjelasan warna. Status kematangan
+    # tetap diambil dari penilaian tiap pisang satu per satu.
     persentase, peta_warna = persentase_warna(hsv, mask_objek)
 
     for warna, daftar in RENTANG_WARNA.items():
@@ -1177,28 +1208,25 @@ def deteksi_pisang(nama_file):
     # Status akhir diambil dari kematangan tiap pisang, bukan dari warna
     # gabungan. Homogen -> "Semua matang"; campuran -> jumlah per kelas.
     warna_dominan = max(persentase, key=persentase.get)
-    kematangan, keterangan_status, kelas_seragam = status_kematangan(
-        daftar_pisang
-    )
+    kematangan, _, kelas_seragam = status_kematangan(daftar_pisang)
+    status_teks = f"Status: {kematangan}."
     if kelas_seragam:
         warna_dominan = PENENTU_KELAS.get(kelas_seragam, warna_dominan)
-        penjelasan = keterangan_status
         if len(daftar_pisang) == 1:
-            penjelasan = (
-                penjelasan_warna(persentase, warna_dominan) + " " + penjelasan
+            status_teks = (
+                penjelasan_warna(persentase, warna_dominan) + " " + status_teks
             )
         catat(
             "Klasifikasi kematangan",
-            penjelasan + " Aturan: hijau = belum matang, kuning = matang, "
+            status_teks + " Aturan: hijau = belum matang, kuning = matang, "
             "cokelat = terlalu matang, hitam = busuk.",
             hasil_segmentasi if len(daftar_pisang) == 1 else gambar_tanda,
         )
     else:
         catat(
             "Klasifikasi per pisang",
-            keterangan_status + " Setiap pisang dinilai sendiri dengan HSV. "
-            "Aturan: hijau = belum matang, kuning = matang, cokelat = "
-            "terlalu matang, hitam = busuk.",
+            status_teks + " Aturan: hijau = belum matang, kuning = matang, "
+            "cokelat = terlalu matang, hitam = busuk.",
             gambar_tanda,
         )
 
@@ -1377,13 +1405,7 @@ def info_citra(
     cup_hsv, _, _ = potong(hsv, cx, cy)
     cup_seg, _, _ = potong(segmentasi, cx, cy)
 
-    klasifikasi_baris = []
-    if kematangan:
-        klasifikasi_baris.append(kv("Klasifikasi", kematangan))
-    if daftar:
-        klasifikasi_baris.append(
-            kv("Kematangan per pisang", ringkas_kematangan(daftar))
-        )
+    klasifikasi_baris = [kv("Klasifikasi", kematangan)] if kematangan else []
 
     sesudah = "\n\n".join([
         bagian(
@@ -1629,8 +1651,6 @@ def laporan_hasil(data):
         ]
     if data.get("kematangan"):
         baris.append(kv("Klasifikasi", data["kematangan"]))
-    if daftar:
-        baris.append(kv("Kematangan per pisang", ringkas_kematangan(daftar)))
     baris += [
         kv(
             "Warna penentu",
@@ -1741,15 +1761,7 @@ def buat_gambar_ringkasan(data):
 
     y_kaki = y_gambar + h_gambar + 26 + 20
     verdict = data.get("kematangan") or ""
-    if verdict:
-        tulis(verdict.upper(), margin, y_kaki + 10, 0.78, 2)
-    elif len(daftar) > 1:
-        jumlah = jumlah_sisir(daftar)
-        teks = (
-            f"{len(daftar)} PISANG DALAM {jumlah} SISIR"
-            if jumlah else f"{len(daftar)} PISANG TERDETEKSI"
-        )
-        tulis(teks, margin, y_kaki + 10, 0.78, 2)
+    tulis(verdict.upper(), margin, y_kaki + 10, 0.78, 2)
 
     if len(daftar) > 1:
         jumlah = jumlah_sisir(daftar)
@@ -1757,10 +1769,7 @@ def buat_gambar_ringkasan(data):
             f"{len(daftar)} pisang dalam {jumlah} sisir"
             if jumlah else f"{len(daftar)} pisang terdeteksi"
         )
-        tulis(
-            f"{rincian} - {ringkas_kematangan(daftar)}.",
-            margin + 2, y_kaki + 36, 0.45, 1, redup,
-        )
+        tulis(f"{rincian}.", margin + 2, y_kaki + 36, 0.45, 1, redup)
     elif verdict:
         tulis(
             f"Warna penentu {dominan.lower()}, "
@@ -2477,10 +2486,9 @@ class JendelaPisang(QMainWindow):
         verdict, keterangan_status, _ = status_kematangan(daftar_pisang)
         self.label_verdict.setText(verdict)
         rincian_sisir = ringkas_sisir(daftar_pisang)
-        if rincian_sisir:
-            self.label_ket.setText(f"{keterangan_status} {rincian_sisir}.")
-        else:
-            self.label_ket.setText(keterangan_status)
+        self.label_ket.setText(
+            (rincian_sisir + ".") if rincian_sisir else keterangan_status
+        )
 
         # Tahapan proses ditampilkan di tampilan kedua
         self.panel_tahapan.set_langkah(langkah)

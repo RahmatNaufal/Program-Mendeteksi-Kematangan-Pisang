@@ -59,6 +59,34 @@ BATAS_ASPEK_GELAP = 1.4    # rasio sisi minimal agar tetap dianggap memanjang
 # dihitung sebagai pisang tersendiri.
 BATAS_LUAS_OBJEK = 2.0
 
+# Pemisahan sisir: beberapa pisang yang saling menempel sering menyatu menjadi
+# satu kontur. Hanya objek besar yang diperiksa sebagai sisir. Batas antar
+# pisang berupa lembah gelap tipis, dicari dengan black-hat pada kanal V.
+BATAS_SISIR_LUAS = 0.20    # bagian citra minimal untuk diperiksa sebagai sisir
+LEBAR_LEMBAH = 19          # ukuran kernel black-hat penonjol lembah gelap
+AMBANG_LEMBAH = 18.0       # selisih kecerahan minimal untuk disebut lembah
+BATAS_INTI_MIN = 0.03      # inti pisang minimal 3% dari luas objek
+BATAS_INTI_GABUNG = 0.30   # inti di bawah 30% median digabung ke tetangga
+BATAS_LANJUT_MIN = 0.12    # pemisahan ulang untuk bagian besar yang tersisa
+BATAS_LANJUT_MAKS = 0.40
+BATAS_HIJAU_LANJUT = 12.0  # bagian hijau yang masih perlu dipisah lagi
+
+# MobileNet dilatih untuk satu pisang, sehingga sisir hijau yang penuh sering
+# dikenali sebagai sayur lain. Bila banyak pisang berhasil dipisah dan warnanya
+# khas pisang, pemeriksaan warna/bentuk boleh mengambil alih penolakan model.
+BATAS_SISIR_MODEL_RAGU = 2   # jumlah pisang minimal untuk mengabaikan model
+BATAS_HIJAU_MODEL_RAGU = 40.0
+BATAS_KUNING_MODEL_RAGU = 10.0
+
+# Penghitungan jumlah pisang memakai YOLO yang sudah dilatih pada dataset
+# sendiri. YOLO menghitung tiap buah langsung dari gambar, termasuk pisang
+# yang saling menempel; watershed tetap dipakai bila model tidak tersedia.
+NAMA_MODEL_YOLO = "pisang_yolo.pt"
+KONFIDENSI_YOLO = 0.35
+KONFIDENSI_YOLO_TAMBAHAN = 0.20  # pisang tersembunyi yang masih diambil
+IOU_YOLO = 0.45
+_MODEL_YOLO = None
+
 KLASIFIKASI_WARNA = {
     "Hijau": "Belum Matang",
     "Kuning": "Matang",
@@ -308,6 +336,357 @@ def persentase_warna(hsv, mask_objek):
     return hasil, peta
 
 
+def pisah_sisir(
+    gambar, hsv, mask_objek, lebar=None, ambang=None, batas_min=None,
+    batas_gabung=None,
+):
+    """
+    Memisahkan satu sisir (beberapa pisang yang saling menempel) menjadi
+    beberapa mask, satu mask untuk satu pisang.
+
+    Lembah gelap di antara pisang ditonjolkan dengan black-hat pada kanal V,
+    lalu dihapus dari mask objek. Komponen yang tersisa dipakai sebagai inti,
+    dan cv2.watershed memperluas tiap inti sampai ke tepi objek. Bila tidak ada
+    minimal dua inti yang wajar, objek dianggap satu pisang apa adanya.
+    """
+    lebar = LEBAR_LEMBAH if lebar is None else lebar
+    ambang = AMBANG_LEMBAH if ambang is None else ambang
+    batas_min = BATAS_INTI_MIN if batas_min is None else batas_min
+    batas_gabung = BATAS_INTI_GABUNG if batas_gabung is None else batas_gabung
+
+    luas_objek = cv2.countNonZero(mask_objek)
+    if luas_objek == 0:
+        return [mask_objek]
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lebar, lebar))
+    blackhat = cv2.morphologyEx(hsv[:, :, 2], cv2.MORPH_BLACKHAT, kernel)
+    _, lembah = cv2.threshold(blackhat, ambang, 255, cv2.THRESH_BINARY)
+
+    sisa = cv2.bitwise_and(mask_objek, cv2.bitwise_not(lembah))
+    sisa = cv2.morphologyEx(sisa, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    jumlah, label, statistik, _ = cv2.connectedComponentsWithStats(sisa)
+
+    batas_kecil = max(60, luas_objek * batas_min)
+    inti = [
+        i for i in range(1, jumlah)
+        if statistik[i, cv2.CC_STAT_AREA] >= batas_kecil
+    ]
+    if len(inti) < 2:
+        return [mask_objek]
+
+    # Inti yang jauh lebih kecil dari median biasanya pecahan tepi, bukan
+    # pisang tersendiri; digabungkan ke pisang terdekat oleh watershed.
+    median = float(np.median([statistik[i, cv2.CC_STAT_AREA] for i in inti]))
+    inti = [
+        i for i in inti
+        if statistik[i, cv2.CC_STAT_AREA] >= batas_gabung * median
+    ]
+    if len(inti) < 2:
+        return [mask_objek]
+
+    penanda = np.full(mask_objek.shape, -1, np.int32)
+    penanda[mask_objek > 0] = 0
+    for nomor, i in enumerate(inti, 1):
+        penanda[label == i] = nomor
+    cv2.watershed(gambar, penanda)
+
+    hasil = []
+    for i in range(1, len(inti) + 1):
+        bagian = (((penanda == i) & (mask_objek > 0)).astype(np.uint8)) * 255
+        if cv2.countNonZero(bagian):
+            hasil.append(bagian)
+    return hasil or [mask_objek]
+
+
+def perbaiki_sisir_besar(gambar, hsv, bagian):
+    """
+    Pemisahan lanjutan untuk sisir padat yang masih menyisakan satu potongan
+    besar berwarna hijau/campuran setelah pemisahan pertama. Potongan kuning
+    atau cokelat yang jelas dibiarkan agar tidak terpecah berlebihan.
+    """
+    if len(bagian) < 2:
+        return bagian
+
+    hasil = []
+    for b in bagian:
+        porsi = cv2.countNonZero(b) / float(b.size)
+        if BATAS_LANJUT_MIN <= porsi <= BATAS_LANJUT_MAKS:
+            persen, _ = persentase_warna(hsv, b)
+            if persen.get("Hijau", 0.0) >= BATAS_HIJAU_LANJUT:
+                dominan = max(persen, key=persen.get)
+                params = (11, 6, 0.01, 0.2) if dominan == "Hijau" else (13, 10, 0.01, 0.2)
+                sub = pisah_sisir(gambar, hsv, b, *params)
+                if len(sub) > 1:
+                    hasil.extend(sub)
+                    continue
+        hasil.append(b)
+    return hasil
+
+
+def potong_satu_pisang(gambar, bbox, margin=0.10):
+    """Cuplikan citra asli untuk satu pisang, dengan sedikit latar di sekitarnya."""
+    x, y, w, h = bbox
+    tambah = max(8, int(round(margin * max(w, h))))
+    tinggi, lebar = gambar.shape[:2]
+    x0, x1 = max(0, x - tambah), min(lebar, x + w + tambah)
+    y0, y1 = max(0, y - tambah), min(tinggi, y + h + tambah)
+    return gambar[y0:y1, x0:x1]
+
+
+def kenali_satu_pisang(gambar, bbox):
+    """Jalankan MobileNetV2 hanya pada satu pisang. None bila model tidak ada."""
+    potongan = potong_satu_pisang(gambar, bbox)
+    if min(potongan.shape[:2]) < 16:
+        return None
+    return kenali_objek(potongan)
+
+
+def muat_model_yolo():
+    """Memuat model penghitung pisang sekali saja. None bila tidak tersedia."""
+    global _MODEL_YOLO
+    if _MODEL_YOLO is not None:
+        return _MODEL_YOLO
+    path = os.path.join(FOLDER, NAMA_MODEL_YOLO)
+    if not os.path.isfile(path):
+        return None
+    try:
+        from ultralytics import YOLO
+        _MODEL_YOLO = YOLO(path)
+    except Exception:
+        _MODEL_YOLO = None
+    return _MODEL_YOLO
+
+
+def buang_kotak_sisir(kotak, lebar, tinggi):
+    """
+    Model YOLO juga dilatih mengenali kotak seluruh sisir. Kotak seperti itu
+    sangat besar dan hampir menutupi gambar, jadi dibuang supaya satu sisir
+    tidak ikut terhitung sebagai satu pisang.
+    """
+    hasil, dibuang = [], 0
+    for k in kotak:
+        _, _, w, h = k["bbox"]
+        porsi = w * h / max(float(lebar * tinggi), 1.0)
+        rasio = max(w / lebar, h / tinggi) / max(
+            min(w / lebar, h / tinggi), 1e-6
+        )
+        if (
+            porsi >= 0.35
+            and (w >= 0.85 * lebar or h >= 0.75 * tinggi or rasio <= 1.4)
+        ):
+            dibuang += 1
+        else:
+            hasil.append(k)
+    return hasil, dibuang
+
+
+def pusat_di_dalam(k, induk, shrink=0.9):
+    """Apakah pusat kotak k berada di dalam kotak induk (dengan sedikit tolerasi)."""
+    x, y, w, h = k["bbox"]
+    cx, cy = x + w / 2, y + h / 2
+    bx, by, bw, bh = induk["bbox"]
+    return (
+        bx + bw * (1 - shrink) / 2 < cx < bx + bw * (1 + shrink) / 2
+        and by + bh * (1 - shrink) / 2 < cy < by + bh * (1 + shrink) / 2
+    )
+
+
+def bagian_tertutup(k, induk):
+    """Bagian dari kotak k yang tertutup kotak induk (0 sampai 1)."""
+    x, y, w, h = k["bbox"]
+    bx, by, bw, bh = induk["bbox"]
+    x1, y1 = max(x, bx), max(y, by)
+    x2, y2 = min(x + w, bx + bw), min(y + h, by + bh)
+    luas_irisan = max(0, x2 - x1) * max(0, y2 - y1)
+    return luas_irisan / max(float(w * h), 1.0)
+
+
+def kotak_yolo(gambar):
+    """
+    Mendeteksi satu kotak untuk setiap pisang. Mengembalikan (kotak, jumlah
+    kotak sisir yang dibuang). Urutan kotak: baris atas dulu, lalu kiri ke
+    kanan. Pisang dengan keyakinan rendah tetap diambil bila bukan duplikat.
+    """
+    model = muat_model_yolo()
+    if model is None:
+        return [], 0
+    try:
+        hasil = model.predict(
+            gambar, conf=KONFIDENSI_YOLO_TAMBAHAN, iou=IOU_YOLO, verbose=False
+        )[0]
+    except Exception:
+        return [], 0
+
+    tinggi, lebar = gambar.shape[:2]
+    baris = max(tinggi * 0.30, 1.0)
+    semua = []
+    for b in hasil.boxes:
+        x0, y0, x1, y1 = [float(v) for v in b.xyxy[0].tolist()]
+        x0, y0 = max(0.0, x0), max(0.0, y0)
+        x1, y1 = min(float(lebar), x1), min(float(tinggi), y1)
+        w, h = x1 - x0, y1 - y0
+        if w < lebar * 0.01 or h < tinggi * 0.01:
+            continue
+        semua.append({
+            "bbox": (int(x0), int(y0), int(w), int(h)),
+            "conf": float(b.conf[0]),
+        })
+
+    kuat, dibuang = buang_kotak_sisir(
+        [k for k in semua if k["conf"] >= KONFIDENSI_YOLO], lebar, tinggi
+    )
+    # Kotak lemah yang sebagian besar tertutup kotak kuat adalah duplikat
+    # deteksi yang sama, bukan pisang tambahan. Pisang yang benar-benar baru
+    # biasanya hanya sedikit tumpang tindih dengan pisang tetangganya.
+    lemah = []
+    for k in semua:
+        if not (KONFIDENSI_YOLO_TAMBAHAN <= k["conf"] < KONFIDENSI_YOLO):
+            continue
+        _, _, w, h = k["bbox"]
+        aspek = max(w, h) / max(min(w, h), 1)
+        # Potongan sangat tipis atau sangat kecil biasanya bukan pisang baru.
+        if aspek > 3.0 or w * h < 0.005 * lebar * tinggi:
+            continue
+        if any(bagian_tertutup(k, induk) >= 0.7 for induk in kuat):
+            continue
+        lemah.append(k)
+    lemah, dibuang_lemah = buang_kotak_sisir(lemah, lebar, tinggi)
+    kotak = kuat + lemah
+    kotak.sort(
+        key=lambda k: (int((k["bbox"][1] + k["bbox"][3] / 2) / baris),
+                       k["bbox"][0])
+    )
+    return kotak, dibuang + dibuang_lemah
+
+
+def tandai_kotak_yolo(gambar, kotak):
+    """Citra dengan kotak deteksi YOLO beserta nilai keyakinannya."""
+    tanda = gambar.copy()
+    for i, k in enumerate(kotak, 1):
+        x, y, w, h = k["bbox"]
+        cv2.rectangle(tanda, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        teks = f"{i} {k['conf']:.2f}"
+        (tw, th), _ = cv2.getTextSize(
+            teks, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1
+        )
+        cv2.rectangle(
+            tanda, (x, y), (x + tw + 6, y + th + 8), (0, 255, 0), cv2.FILLED
+        )
+        cv2.putText(
+            tanda, teks, (x + 3, y + th + 4),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 1, cv2.LINE_AA,
+        )
+    return tanda
+
+
+def pisang_dari_yolo(gambar, hsv, mask_pisang, kotak):
+    """
+    Menyusun daftar pisang dari kotak YOLO. HSV tetap menilai kematangan dan
+    MobileNetV2 mengenali tiap buah satu per satu.
+    """
+    daftar = []
+    mask_gabung = np.zeros_like(mask_pisang)
+
+    for k in kotak:
+        x, y, w, h = k["bbox"]
+        tinggi, lebar = mask_pisang.shape
+        x1, y1 = min(lebar, x + w), min(tinggi, y + h)
+        mask_kotak = np.zeros_like(mask_pisang)
+        mask_kotak[y:y1, x:x1] = 255
+        mask_bagian = cv2.bitwise_and(mask_kotak, mask_pisang)
+        # Pisang sangat gelap kadang keluar dari mask warna; pakai kotaknya.
+        if cv2.countNonZero(mask_bagian) < 20:
+            mask_bagian = mask_kotak
+        mask_gabung = cv2.bitwise_or(mask_gabung, mask_bagian)
+
+        persen_satu, _ = persentase_warna(hsv, mask_bagian)
+        dominan_satu = max(persen_satu, key=persen_satu.get)
+        daftar.append({
+            "nomor": len(daftar) + 1,
+            "objek": len(daftar) + 1,
+            "bagian": 0,
+            "jumlah_bagian": 1,
+            "bbox": (x, y, w, h),
+            "persentase": persen_satu,
+            "dominan": dominan_satu,
+            "kematangan": KLASIFIKASI_WARNA[dominan_satu],
+            "luas": cv2.countNonZero(mask_bagian),
+            "mask": mask_bagian,
+            "keyakinan": k["conf"],
+            "pengenalan": kenali_satu_pisang(gambar, (x, y, w, h)),
+        })
+    return daftar, mask_gabung
+
+
+def ringkas_pengenalan(pengenalan):
+    """Teks ringkas hasil MobileNet untuk satu pisang."""
+    if pengenalan is None:
+        return "model tidak tersedia"
+    banana = angka(pengenalan["peluang_pisang"] * 100, 1)
+    if pengenalan["pisang_di_top"]:
+        return f"banana {banana}%"
+    return (
+        f"banana {banana}%, kelas teratas "
+        f"{nama_kelas(pengenalan['kelas_top1'])} "
+        f"{angka(pengenalan['peluang_top1'] * 100, 1)}%"
+    )
+
+
+def gambar_satu_persatu(gambar, daftar_pisang, kolom=4, ukuran=140):
+    """
+    Kartu berisi cuplikan tiap pisang secara terpisah, diberi nomor dan
+    kematangan. Dipakai sebagai tahap "Identifikasi satu per satu".
+    """
+    if not daftar_pisang:
+        return gambar.copy()
+
+    baris = int(np.ceil(len(daftar_pisang) / float(kolom)))
+    jarak, pinggir, kepala = 10, 14, 30
+    lebar = pinggir * 2 + kolom * ukuran + (kolom - 1) * jarak
+    tinggi = pinggir + kepala + baris * (ukuran + 26) + (baris - 1) * jarak
+    kartu = np.full((tinggi, lebar, 3), 245, np.uint8)
+
+    def tulis(teks, x, y, skala, tebal, warna):
+        cv2.putText(
+            kartu, teks, (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX,
+            skala, warna, tebal, cv2.LINE_AA,
+        )
+
+    tulis(
+        f"{len(daftar_pisang)} pisang diidentifikasi satu per satu",
+        pinggir, pinggir + 16, 0.55, 2, (35, 40, 45),
+    )
+
+    for i, objek in enumerate(daftar_pisang):
+        b, g, r = hex_ke_bgr(WARNA_DATA[objek["dominan"]])
+        baris_ke, kolom_ke = divmod(i, kolom)
+        x = pinggir + kolom_ke * (ukuran + jarak)
+        y = pinggir + kepala + baris_ke * (ukuran + 26 + jarak)
+
+        potongan = potong_satu_pisang(gambar, objek["bbox"])
+        skala = min(ukuran / potongan.shape[1], ukuran / potongan.shape[0])
+        kecil = cv2.resize(
+            potongan,
+            (max(1, round(potongan.shape[1] * skala)),
+             max(1, round(potongan.shape[0] * skala))),
+            interpolation=cv2.INTER_AREA,
+        )
+        kx = x + (ukuran - kecil.shape[1]) // 2
+        ky = y + (ukuran - kecil.shape[0]) // 2
+        kartu[ky:ky + kecil.shape[0], kx:kx + kecil.shape[1]] = kecil
+        cv2.rectangle(kartu, (x, y), (x + ukuran, y + ukuran), (b, g, r), 2)
+
+        teks = f"{objek['nomor']}. {objek['kematangan']}"
+        (tw, th), _ = cv2.getTextSize(
+            teks, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1
+        )
+        tulis(
+            teks, x + max(0, (ukuran - tw) / 2), y + ukuran + th + 4,
+            0.42, 1, (b, g, r),
+        )
+    return kartu
+
+
 def ringkas_kematangan(daftar_pisang):
     """Jumlah pisang per tingkat kematangan, mis. '2 matang, 1 busuk'."""
     urutan = ["Belum Matang", "Matang", "Terlalu Matang", "Busuk"]
@@ -385,6 +764,10 @@ def deteksi_pisang(nama_file):
 
     if gambar is None:
         raise ValueError("Gambar tidak dapat dibaca.")
+
+    # YOLO dijalankan pada citra resolusi penuh agar kotaknya tidak berubah
+    # akibat pengecilan; hasilnya nanti diskalakan ke ukuran tampilan.
+    gambar_mentah = gambar.copy()
 
     # Daftar tahapan proses untuk ditampilkan di GUI.
     # Setiap tahap berisi judul, keterangan, dan citra hasil tahap tersebut.
@@ -640,12 +1023,64 @@ def deteksi_pisang(nama_file):
         gambar_kontur,
     )
 
-    # Mask gabungan semua pisang yang terdeteksi
-    mask_objek = np.zeros_like(mask_pisang)
-    for k in kandidat:
-        cv2.drawContours(
-            mask_objek, [k], -1, 255, thickness=cv2.FILLED
+    # Penghitung utama: YOLO dilatih pada dataset pisang ini dan mengenali
+    # tiap buah langsung dari gambar, termasuk yang saling menempel. Watershed
+    # dipakai sebagai cadangan bila model YOLO tidak tersedia.
+    kotak, sisir_yolo_dibuang = kotak_yolo(gambar_mentah)
+    faktor_kotak = gambar.shape[1] / float(gambar_mentah.shape[1])
+    for k in kotak:
+        x, y, w, h = k["bbox"]
+        k["bbox"] = (
+            int(round(x * faktor_kotak)), int(round(y * faktor_kotak)),
+            max(1, int(round(w * faktor_kotak))),
+            max(1, int(round(h * faktor_kotak))),
         )
+    daftar_pisang = None
+    if kotak:
+        conf = ", ".join(f"{k['conf']:.2f}" for k in kotak[:6])
+        catat(
+            "Deteksi YOLO",
+            f"{NAMA_MODEL_YOLO} menemukan {len(kotak)} kotak pisang "
+            f"(confidence ≥ {angka(KONFIDENSI_YOLO, 2)}; pisang tersembunyi "
+            f"dari {angka(KONFIDENSI_YOLO_TAMBAHAN, 2)}, NMS IoU "
+            f"{angka(IOU_YOLO, 2)}). {sisir_yolo_dibuang} kotak seluruh sisir "
+            f"tidak dihitung sebagai pisang. Keyakinan beberapa kotak: {conf}. "
+            "Setiap kotak dinilai kematangannya sendiri.",
+            tandai_kotak_yolo(gambar, kotak),
+        )
+        daftar_pisang, mask_objek = pisang_dari_yolo(
+            gambar, hsv, mask_pisang, kotak
+        )
+        bagian_per_objek = [[o["mask"]] for o in daftar_pisang]
+        banyak_sisir = 0
+    else:
+        catat(
+            "Deteksi YOLO (dilewati)",
+            f"Model {NAMA_MODEL_YOLO} tidak tersedia atau gagal dijalankan, "
+            "jadi pisang dipisahkan memakai lembah gelap + watershed.",
+            gambar,
+        )
+        # Satu kontur besar bisa berisi satu sisir (beberapa pisang yang
+        # menempel). Kontur itu dipecah menjadi satu mask per pisang.
+        bagian_per_objek = []
+        banyak_sisir = 0
+        for k in kandidat:
+            mask_satu = mask_dari_kontur(k, mask_pisang.shape)
+            porsi = cv2.countNonZero(mask_satu) / float(mask_satu.size)
+            if porsi >= BATAS_SISIR_LUAS:
+                bagian = pisah_sisir(gambar, hsv, mask_satu)
+                if len(bagian) > 1:
+                    bagian = perbaiki_sisir_besar(gambar, hsv, bagian)
+                    banyak_sisir += 1
+            else:
+                bagian = [mask_satu]
+            bagian_per_objek.append(bagian)
+
+        # Mask gabungan semua pisang yang terdeteksi (satu per pisang)
+        mask_objek = np.zeros_like(mask_pisang)
+        for bagian in bagian_per_objek:
+            for mask_bagian in bagian:
+                mask_objek = cv2.bitwise_or(mask_objek, mask_bagian)
 
     # Menghitung total piksel objek
     total_piksel = cv2.countNonZero(mask_objek)
@@ -653,10 +1088,22 @@ def deteksi_pisang(nama_file):
     if total_piksel == 0:
         raise ValueError("Area objek pisang kosong.")
 
+    total_bagian = len(kotak) if kotak else sum(
+        len(bagian) for bagian in bagian_per_objek
+    )
+    if kotak:
+        ket_mask = (
+            f"{len(kotak)} kotak YOLO diiris pada mask warna, menghasilkan "
+            f"{total_bagian} pisang yang dihitung satu per satu."
+        )
+    else:
+        ket_mask = (
+            f"{len(kandidat)} kontur pisang diisi penuh (cv2.FILLED), lalu "
+            f"{banyak_sisir} sisir dipecah menjadi {total_bagian} pisang."
+        )
     catat(
         "Mask objek pisang",
-        f"{len(kandidat)} kontur pisang diisi penuh (cv2.FILLED) menjadi mask "
-        f"objek. Total piksel objek: {angka(total_piksel, 0)} "
+        ket_mask + f" Total piksel objek: {angka(total_piksel, 0)} "
         f"({angka(total_piksel / mask_objek.size * 100, 1)}% dari citra).",
         mask_objek,
     )
@@ -696,7 +1143,32 @@ def deteksi_pisang(nama_file):
     pisang, alasan_tolak = putuskan_pisang(
         pengenalan, alasan, persentase["Hitam"], aspek
     )
+
+    # Model melihat citra utuh, jadi sisir yang berisi banyak pisang hijau
+    # mudah salah dikenali. Bila pisangnya berhasil dipisah satu per satu dan
+    # warnanya jelas khas pisang, penolakan model diganti oleh pemeriksaan
+    # warna dan bentuk tersebut.
+    catatan_sisir = ""
+    warna_sisir = (
+        persentase["Hijau"] >= BATAS_HIJAU_MODEL_RAGU
+        and persentase["Kuning"] >= BATAS_KUNING_MODEL_RAGU
+    )
+    bentuk_wajar = (
+        aspek >= BATAS_ASPEK_MIN
+        and sum(persentase.values()) >= BATAS_WARNA_MIN
+        and not any("hampir seluruh gambar" in a for a in alasan)
+    )
+    if not pisang and total_bagian >= BATAS_SISIR_MODEL_RAGU and warna_sisir and bentuk_wajar:
+        pisang = True
+        alasan_tolak = ""
+        catatan_sisir = (
+            " Model ragu pada sisir utuh, tetapi "
+            f"{total_bagian} pisang terdeteksi dan warnanya khas pisang, "
+            "jadi tiap pisang dinilai satu per satu."
+        )
+
     ringkasan_periksa = ("Lolos. " if pisang else "Ditolak. ") + ringkasan
+    ringkasan_periksa += catatan_sisir
     if (
         pisang
         and pengenalan is not None
@@ -712,34 +1184,70 @@ def deteksi_pisang(nama_file):
     if not pisang:
         raise BukanPisang(alasan_tolak, gambar, langkah)
 
-    # Warna dan kematangan dihitung untuk setiap pisang satu per satu.
-    daftar_pisang = []
-    for nomor, kontur_objek in enumerate(kandidat, 1):
-        mask_satu = mask_dari_kontur(kontur_objek, mask_pisang.shape)
-        persen_satu, _ = persentase_warna(hsv, mask_satu)
-        dominan_satu = max(persen_satu, key=persen_satu.get)
-        daftar_pisang.append({
-            "nomor": nomor,
-            "bbox": cv2.boundingRect(kontur_objek),
-            "persentase": persen_satu,
-            "dominan": dominan_satu,
-            "kematangan": KLASIFIKASI_WARNA[dominan_satu],
-            "luas": cv2.contourArea(kontur_objek),
-        })
+    # Jalur YOLO sudah mengisi daftar_pisang lebih awal. Pada jalur watershed,
+    # tiap bagian sisir mendapat nomor sendiri dan dinilai satu per satu.
+    if daftar_pisang is None:
+        daftar_pisang = []
+        for nomor_objek, bagian in enumerate(bagian_per_objek, 1):
+            for bagian_ke, mask_bagian in enumerate(bagian, 1):
+                persen_satu, _ = persentase_warna(hsv, mask_bagian)
+                dominan_satu = max(persen_satu, key=persen_satu.get)
+                bbox_satu = cv2.boundingRect(mask_bagian)
+                daftar_pisang.append({
+                    "nomor": len(daftar_pisang) + 1,
+                    "objek": nomor_objek,
+                    "bagian": bagian_ke if len(bagian) > 1 else 0,
+                    "jumlah_bagian": len(bagian),
+                    "bbox": bbox_satu,
+                    "persentase": persen_satu,
+                    "dominan": dominan_satu,
+                    "kematangan": KLASIFIKASI_WARNA[dominan_satu],
+                    "luas": cv2.countNonZero(mask_bagian),
+                    "mask": mask_bagian,
+                    "pengenalan": kenali_satu_pisang(gambar, bbox_satu),
+                })
 
     gambar_tanda = tandai_pisang(gambar, daftar_pisang)
-    rincian = [
-        f"Pisang {objek['nomor']}: {objek['kematangan']} "
-        f"(dominan {objek['dominan'].lower()}, "
-        f"{angka(objek['persentase'][objek['dominan']], 1)}% dari pisang ini, "
-        f"luas {angka(objek['luas'] / mask_objek.size * 100, 1)}% citra)."
-        for objek in daftar_pisang
-    ]
+    if banyak_sisir:
+        catat(
+            "Pemisahan sisir",
+            f"{banyak_sisir} objek besar ternyata berisi lebih dari satu "
+            "pisang. Lembah gelap antar-pisang (black-hat) dipakai sebagai "
+            f"batas, lalu watershed memisahkannya sehingga {len(daftar_pisang)} "
+            "pisang dihitung satu per satu.",
+            gambar_tanda,
+        )
+
+    rincian = []
+    for objek in daftar_pisang:
+        teks = (
+            f"Pisang {objek['nomor']}: {objek['kematangan']} "
+            f"(dominan {objek['dominan'].lower()}, "
+            f"{angka(objek['persentase'][objek['dominan']], 1)}% dari pisang ini, "
+            f"luas {angka(objek['luas'] / mask_objek.size * 100, 1)}% citra, "
+            f"pengenalan {ringkas_pengenalan(objek['pengenalan'])})"
+        )
+        if objek["jumlah_bagian"] > 1:
+            teks += (
+                f", bagian {objek['bagian']} dari {objek['jumlah_bagian']} "
+                f"pada objek {objek['objek']}"
+            )
+        if objek.get("keyakinan") is not None:
+            teks += f", keyakinan YOLO {angka(objek['keyakinan'] * 100, 1)}%"
+        rincian.append(teks + ".")
     catat(
         "Rincian tiap pisang",
-        f"{len(daftar_pisang)} pisang terdeteksi. Setiap kontur dihitung "
-        "warnanya sendiri, lalu dinilai kematangannya. " + " ".join(rincian),
+        f"{len(daftar_pisang)} pisang terdeteksi. Setiap pisang dipisah, "
+        "dikenali dengan MobileNet, lalu komposisi warnanya dihitung sendiri "
+        "untuk menentukan kematangannya. " + " ".join(rincian),
         gambar_tanda,
+    )
+    catat(
+        "Identifikasi satu per satu",
+        f"Cuplikan {len(daftar_pisang)} pisang ditampilkan terpisah dengan "
+        "nomor dan kematangan masing-masing. Nomor ini sama dengan kotak pada "
+        "citra berlabel.",
+        gambar_satu_persatu(gambar, daftar_pisang),
     )
 
     # Menentukan warna dominan gabungan dan kematangan keseluruhan.
@@ -1335,7 +1843,22 @@ def laporan_hasil(data):
                 kv("  Komposisi", komposisi or "-"),
                 kv("  Posisi kotak", f"x {x}, y {y}, {w} x {h} piksel"),
                 kv("  Luas objek", f"{angka(objek['luas'], 0)} piksel"),
+                kv(
+                    "  Pengenalan",
+                    ringkas_pengenalan(objek.get("pengenalan")),
+                ),
             ]
+            if objek.get("keyakinan") is not None:
+                baris.append(kv(
+                    "  Keyakinan YOLO",
+                    f"{angka(objek['keyakinan'] * 100, 1)}%",
+                ))
+            if objek.get("jumlah_bagian", 0) > 1:
+                baris.append(kv(
+                    "  Asal",
+                    f"bagian {objek['bagian']} dari {objek['jumlah_bagian']} "
+                    f"pada objek {objek['objek']}",
+                ))
 
     langkah = data.get("langkah") or []
     if langkah:
@@ -2453,7 +2976,8 @@ class JendelaPisang(QMainWindow):
             chip.setToolTip(
                 f"Pisang {objek['nomor']}: dominan "
                 f"{objek['dominan'].lower()} "
-                f"{angka(objek['persentase'][objek['dominan']], 1)}%"
+                f"{angka(objek['persentase'][objek['dominan']], 1)}%\n"
+                f"Pengenalan: {ringkas_pengenalan(objek.get('pengenalan'))}"
             )
             baris, kolom = divmod(i, 2)
             if i == len(daftar) - 1 and len(daftar) % 2:
