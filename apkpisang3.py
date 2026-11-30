@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
 AMBANG_GELAP = 55
 
 # Sisi terpanjang gambar disesuaikan ke ukuran ini (rasio aspek tetap).
-# Gambar 3:2 tetap menjadi 600 xhttp://127.0.0.1:8000/ 400 seperti sebelumnya.
+# Gambar 3:2 tetap menjadi 600 × 400 seperti sebelumnya.
 UKURAN_MAKS = 600
 
 # Batas pemeriksaan "apakah objek ini pisang?". Ubah angkanya bila perlu.
@@ -151,6 +151,7 @@ BATAS_HIJAU_LANJUT = 12.0  # persentase hijau minimal untuk pemisahan lanjutan
 # bukan pisang; YOLO hanya menghitung pisang setelah gambar diterima.
 NAMA_MODEL_YOLO = "pisang_yolo.pt"
 KONFIDENSI_YOLO = 0.25
+KONFIDENSI_YOLO_TAMBAHAN = 0.15  # pisang tersembunyi yang masih diambil
 IOU_YOLO = 0.40
 _MODEL_YOLO = None
 
@@ -400,9 +401,9 @@ def putuskan_pisang(pengenalan, alasan_bentuk, hitam=0.0, aspek=0.0):
         if peluang < AMBANG_TOLAK:
             nama = nama_kelas(pengenalan["kelas_top1"])
             return False, (
-                f"Komputer mengenali objek ini sebagai {nama} bukan pisang "
-                # f"({angka(pengenalan['peluang_top1'] * 100, 0)}%), bukan pisang "
-                # f"(peluang pisang hanya {angka(peluang * 100, 1)}%)."
+                f"Komputer mengenali objek ini sebagai {nama} "
+                f"({angka(pengenalan['peluang_top1'] * 100, 0)}%), bukan pisang "
+                f"(peluang pisang hanya {angka(peluang * 100, 1)}%)."
             )
         awalan = "Model tidak yakin. "
     else:
@@ -1060,6 +1061,33 @@ def gabungkan_kotak(awal, tambahan):
     return hasil
 
 
+def buang_kotak_sisir(kotak, lebar, tinggi):
+    """Buang kotak seluruh sisir yang ikut dikenali YOLO sebagai pisang."""
+    hasil = []
+    for k in kotak:
+        _, _, w, h = k["bbox"]
+        porsi = w * h / max(float(lebar * tinggi), 1.0)
+        rasio = max(w / lebar, h / tinggi) / max(
+            min(w / lebar, h / tinggi), 1e-6
+        )
+        if porsi >= 0.35 and (
+            w >= 0.85 * lebar or h >= 0.75 * tinggi or rasio <= 1.4
+        ):
+            continue
+        hasil.append(k)
+    return hasil
+
+
+def bagian_tertutup(k, induk):
+    """Bagian dari kotak k yang tertutup kotak induk (0 sampai 1)."""
+    x, y, w, h = k["bbox"]
+    bx, by, bw, bh = induk["bbox"]
+    x1, y1 = max(x, bx), max(y, by)
+    x2, y2 = min(x + w, bx + bw), min(y + h, by + bh)
+    luas = max(0, x2 - x1) * max(0, y2 - y1)
+    return luas / max(float(w * h), 1.0)
+
+
 def kotak_yolo(gambar, campuran=False, conf=None, saring=True):
     """
     Mendeteksi kotak tiap pisang. Mengembalikan list berisi
@@ -1072,7 +1100,15 @@ def kotak_yolo(gambar, campuran=False, conf=None, saring=True):
     model = muat_model_yolo()
     if model is None:
         return []
-    batas_conf = KONFIDENSI_YOLO if conf is None else conf
+    # Gambar pisang murni tidak perlu penyaring warna/MobileNet per kotak:
+    # YOLO sudah dilatih pada dataset ini. Ambang rendah dipakai untuk
+    # menangkap pisang yang tersembunyi, lalu duplikatnya dibuang di bawah.
+    if conf is None:
+        batas_conf = (
+            KONFIDENSI_YOLO_TAMBAHAN if not saring else KONFIDENSI_YOLO
+        )
+    else:
+        batas_conf = conf
     try:
         hasil = model.predict(
             gambar, conf=batas_conf, iou=IOU_YOLO, verbose=False
@@ -1082,7 +1118,7 @@ def kotak_yolo(gambar, campuran=False, conf=None, saring=True):
 
     tinggi, lebar = gambar.shape[:2]
     baris = max(tinggi * 0.30, 1.0)
-    kotak = []
+    semua = []
     for b in hasil.boxes:
         x0, y0, x1, y1 = [float(v) for v in b.xyxy[0].tolist()]
         x0, y0 = max(0.0, x0), max(0.0, y0)
@@ -1092,11 +1128,11 @@ def kotak_yolo(gambar, campuran=False, conf=None, saring=True):
             continue
         bbox = (int(x0), int(y0), int(w), int(h))
         nilai = nilai_kotak(gambar, bbox)
-        # `saring=False` dipakai jalur pisang coklat: kotak yang tampak gelap
-        # tetap perlu dipertimbangkan karena warnanya bukan kuning terang.
+        # `saring=False` dipakai jalur pisang murni/coklat: kotak yang tampak
+        # gelap tetap perlu dipertimbangkan karena warnanya bukan kuning terang.
         if nilai is None or (saring and not nilai["lolos"]):
             continue
-        kotak.append({
+        semua.append({
             "bbox": bbox,
             "conf": float(b.conf[0]),
             "pusat_y": (y0 + y1) / 2,
@@ -1105,6 +1141,27 @@ def kotak_yolo(gambar, campuran=False, conf=None, saring=True):
             "top_indeks": nilai["top_indeks"],
             "top_peluang": nilai["top_peluang"],
         })
+
+    # Kotak seluruh sisir juga dikenali sebagai "banana"; ia bukan satu buah.
+    semua = buang_kotak_sisir(semua, lebar, tinggi)
+
+    if conf is None and not saring:
+        kuat = [k for k in semua if k["conf"] >= KONFIDENSI_YOLO]
+        lemah = []
+        for k in semua:
+            if k["conf"] >= KONFIDENSI_YOLO:
+                continue
+            _, _, w, h = k["bbox"]
+            if max(w, h) / max(min(w, h), 1) > 3.0:
+                continue
+            if w * h < 0.003 * lebar * tinggi:
+                continue
+            if any(bagian_tertutup(k, induk) >= 0.7 for induk in kuat):
+                continue
+            lemah.append(k)
+        kotak = kuat + lemah
+    else:
+        kotak = semua
 
     if campuran:
         patokan = [k for k in kotak if bukti_pisang(k)]
@@ -1160,12 +1217,18 @@ def kotak_yolo_adaptif(
     global. Hasil penyempurnaan bentuk dipakai untuk membedakan pisang yang
     bertumpang tindih dari duplikasi kotak yang sama.
     """
-    kotak = kotak_yolo(gambar, campuran=campuran)
-    ambang_diturunkan = False
-
     indeks1, peluang1 = pengenalan["top"][0] if pengenalan and pengenalan["top"] else (None, 0.0)
     dominan_lain = indeks1 != INDEKS_PISANG and peluang1 >= 0.70
     peluang = pengenalan["peluang_pisang"] if pengenalan else 0.0
+
+    # Gambar pisang murni: percayakan penghitungan pada YOLO yang sudah
+    # dilatih dengan anotasi sendiri. Penyaring warna/MobileNet per kotak
+    # justru membuang pisang hijau atau yang tertutup sisir lain.
+    pisang_murni = (
+        not campuran and peluang >= BATAS_GLOBAL_PISANG
+    )
+    kotak = kotak_yolo(gambar, campuran=campuran, saring=not pisang_murni)
+    ambang_diturunkan = False
     ada_kuat_normal = any(bukti_pisang(k) for k in kotak)
     pakai_bentuk = dominan_lain and ada_kuat_normal
 
@@ -1743,8 +1806,10 @@ def deteksi_pisang(nama_file):
         catat(
             "Deteksi YOLO",
             f"Model {NAMA_MODEL_YOLO} menemukan {len(kotak)} kotak pisang "
-            f"(confidence kotak terendah {ambang_pakai:.2f}, NMS IoU {IOU_YOLO:.1f}). "
-            f"Keyakinan beberapa kotak: {conf}. Kotak buah lain dibuang. "
+            f"(confidence terendah {ambang_pakai:.2f} dari ambang "
+            f"{KONFIDENSI_YOLO_TAMBAHAN:.2f}, NMS IoU {IOU_YOLO:.2f}). "
+            f"Keyakinan beberapa kotak: {conf}. Kotak seluruh sisir dan kotak "
+            "buah lain tidak dihitung sebagai satu pisang. "
             + (
                 "Tiap kotak disempurnakan dengan GrabCut menjadi kontur yang "
                 "mengikuti bentuk pisang; kotak tipis hanya penunjuk. "
@@ -2029,6 +2094,25 @@ def info_citra(
 
     klasifikasi_baris = [kv("Klasifikasi", kematangan)] if kematangan else []
 
+    # Jumlah pisang ikut tampil di detail, bukan hanya di status utama.
+    daftar = daftar or []
+    sisir = daftar_sisir(daftar)
+    rincian_pisang = [kv("Pisang terdeteksi", angka(len(daftar), 0))]
+    if sisir:
+        rincian_pisang += [
+            kv("Sisir terdeteksi", angka(len(sisir), 0)),
+            kv("Isi tiap sisir", ringkas_sisir(daftar)),
+        ]
+    for objek in daftar:
+        persen = objek["persentase"]
+        rincian_pisang.append(
+            f"Pisang {objek['nomor']}: {objek['kematangan']} "
+            f"(warna penentu {objek['dominan'].lower()}, "
+            f"{angka(persen[objek['dominan']], 1)}% dari buah ini)"
+        )
+    if not daftar:
+        rincian_pisang.append("Tidak ada pisang terdeteksi.")
+
     sesudah = "\n\n".join([
         bagian(
             "1. Pengubahan ukuran",
@@ -2072,6 +2156,7 @@ def info_citra(
             "Hasil segmentasi (B, G, R)", blok_matriks(cup_seg, "BGR"),
         ),
         bagian("8. Histogram kanal HSV pada objek", *ringkas_histogram(hist, n_obj)),
+        bagian("9. Jumlah dan rincian pisang", *rincian_pisang),
     ])
 
     return sebelum, sesudah, hist
@@ -2954,7 +3039,7 @@ class JendelaPisang(QMainWindow):
         utama.setContentsMargins(0, 0, 0, 0)
         utama.setSpacing(0)
 
-        # Dua tampilan di area kiri: hasil (asli + segmentasi) dan tahapan proses
+        # Dua tampilan di area kiri: hasil (asli + analisis) dan tahapan proses
         self.tumpuk = QStackedWidget()
         self.tumpuk.addWidget(self._buat_panggung())
         self.tumpuk.addWidget(self._buat_halaman_tahapan())
@@ -2975,11 +3060,11 @@ class JendelaPisang(QMainWindow):
         self.area_asli = AreaGambar(
             "Seret foto pisang ke sini,\natau pilih Buka gambar (Ctrl+O)"
         )
-        self.area_segmentasi = AreaGambar("Hasil segmentasi tampil di sini")
+        self.area_hasil = AreaGambar("Hasil analisis tampil di sini")
 
         for area, keterangan, atribut in (
             (self.area_asli, "Asli", "label_asli"),
-            (self.area_segmentasi, "Segmentasi", "label_segmentasi"),
+            (self.area_hasil, "Hasil analisis", "label_hasil"),
         ):
             kolom = QVBoxLayout()
             kolom.setSpacing(10)
@@ -3093,8 +3178,8 @@ class JendelaPisang(QMainWindow):
 
         self.area_asli.set_gambar(numpy_ke_pixmap(gambar))
         self.label_asli.setText("Asli")
-        self.area_segmentasi.set_gambar(numpy_ke_pixmap(segmentasi))
-        self.label_segmentasi.setText("Segmentasi")
+        self.area_hasil.set_gambar(numpy_ke_pixmap(gambar_tanda))
+        self.label_hasil.setText("Hasil analisis")
 
         for warna, nilai in persentase.items():
             self.baris[warna].isi(f"{angka(nilai, 1)}%", warna == dominan)
@@ -3151,7 +3236,7 @@ class JendelaPisang(QMainWindow):
         """Gambar tidak berisi pisang: tampilkan alasannya, hasil lama dibersihkan."""
         self.area_asli.set_gambar(numpy_ke_pixmap(e.gambar))
         self.label_asli.setText("Asli")
-        self.area_segmentasi.hapus()
+        self.area_hasil.hapus()
         self.jalur.atur()
         for baris in self.baris.values():
             baris.isi("")
@@ -3200,7 +3285,8 @@ class JendelaPisang(QMainWindow):
     def reset_hasil(self):
         self.area_asli.hapus()
         self.label_asli.setText("Asli")
-        self.area_segmentasi.hapus()
+        self.area_hasil.hapus()
+        self.label_hasil.setText("Hasil analisis")
         self.panel_tahapan.kosongkan()
         self._tampilan_hasil()
         self.tombol_tahapan.setEnabled(False)
@@ -3221,6 +3307,10 @@ class JendelaPisang(QMainWindow):
 # ==========================================================
 
 if __name__ == "__main__":
+    # Hangatkan model sekali agar analisis gambar pertama tidak terasa lama.
+    muat_model()
+    muat_model_yolo()
+
     app = QApplication(sys.argv)
 
     font = QFont("Bahnschrift")
